@@ -9,10 +9,13 @@ the full-size pixel file is memory mapped and mutated in place while small
 per-window records (deltas and view baselines) hold historical bytes.
 """
 from dataclasses import dataclass
+import bisect
+import contextlib
 import json
 import mmap
 import os
 import struct
+import tempfile
 import threading
 import zlib
 
@@ -695,3 +698,667 @@ class ProofStore:
 
     def __exit__(self, *exc):
         self.close()
+
+
+# ---------------------------------------------------------------------------
+# Bounded Classic TIFF reel delivery
+# ---------------------------------------------------------------------------
+
+TIFF_MAX_SOURCE = 64 * 1024 * 1024
+TIFF_MAX_FACES = 32
+TIFF_MAX_IFD_ENTRIES = 32
+TIFF_MAX_TIFF_SIDE = 2048
+TIFF_MAX_ROWS_PER_STRIP = 64
+TIFF_MAX_STRIP_BYTES = 136 * 1024
+TIFF_READ_CHUNK = 64 * 1024
+
+TIFF_TAG_WIDTH = 256
+TIFF_TAG_LENGTH = 257
+TIFF_TAG_BITS_PER_SAMPLE = 258
+TIFF_TAG_COMPRESSION = 259
+TIFF_TAG_PHOTOMETRIC = 262
+TIFF_TAG_ORIENTATION = 274
+TIFF_TAG_SAMPLES_PER_PIXEL = 277
+TIFF_TAG_ROWS_PER_STRIP = 278
+TIFF_TAG_STRIP_OFFSETS = 273
+TIFF_TAG_STRIP_BYTE_COUNTS = 279
+TIFF_TAG_PAGE_NUMBER = 297
+TIFF_TAG_PREDICTOR = 317
+TIFF_TAG_SAMPLE_FORMAT = 339
+TIFF_TAG_PLANAR_CONFIGURATION = 284
+
+_TIFF_TYPE_SIZES = {
+    1: 1,   # BYTE
+    2: 1,   # ASCII
+    3: 2,   # SHORT
+    4: 4,   # LONG
+    5: 8,   # RATIONAL
+    6: 1,   # SBYTE
+    7: 1,   # UNDEFINED
+    8: 2,   # SSHORT
+    9: 4,   # SLONG
+    10: 8,  # SRATIONAL
+    11: 4,  # FLOAT
+    12: 8,  # DOUBLE
+}
+
+
+class InvalidTIFF(ValueError):
+    """A TIFF directory, profile, page, or strip failed validation."""
+
+    def __init__(self, message='invalid TIFF', *, code='directory',
+                 page=None, strip=None):
+        super().__init__(message)
+        self.code = code
+        self.page = page
+        self.strip = strip
+
+
+@dataclass(frozen=True)
+class _IFDEntry:
+    tag: int
+    type: int
+    count: int
+    value: bytes
+
+    @property
+    def data_size(self):
+        size = _TIFF_TYPE_SIZES.get(self.type)
+        return None if size is None else size * self.count
+
+    def value_offset(self, endian):
+        return struct.unpack(endian + 'I', self.value)[0]
+
+
+@dataclass
+class _PageRecord:
+    number: int
+    total: int
+    ifd_offset: int
+    endian: str
+    entries: tuple
+    by_tag: dict
+    profile: object = None
+
+
+@dataclass(frozen=True)
+class _Profile:
+    width: int
+    height: int
+    rows_per_strip: int
+    compression: int
+    orientation: int
+    predictor: int
+    offsets: tuple
+    byte_counts: tuple
+    strip_count: int
+
+    @property
+    def corrected_width(self):
+        return self.height if self.orientation == 6 else self.width
+
+    @property
+    def corrected_height(self):
+        return self.width if self.orientation == 6 else self.height
+
+
+class _ScratchPlane:
+    """A corrected grayscale plane kept outside the Python heap."""
+
+    __slots__ = ('path', 'fd', 'mmap', 'width', 'height', 'orientation',
+                 'corrected_width', 'corrected_height', '_closed')
+
+    def __init__(self, scratch, page_number, width, height, orientation):
+        fd, path = tempfile.mkstemp(
+            prefix='proof-tiff-', suffix=f'-page{page_number}.raw', dir=scratch)
+        self.path = path
+        self.fd = fd
+        self.mmap = None
+        self.width = width
+        self.height = height
+        self.orientation = orientation
+        self.corrected_width = height if orientation == 6 else width
+        self.corrected_height = width if orientation == 6 else height
+        self._closed = False
+        try:
+            os.ftruncate(fd, width * height)
+            self.mmap = mmap.mmap(fd, width * height, access=mmap.ACCESS_WRITE)
+        except BaseException:
+            self.close()
+            raise
+
+    def write_strip(self, strip_index, first_row, row_count, samples):
+        plane = self.mmap
+        if self.orientation == 1:
+            start = first_row * self.width
+            end = start + row_count * self.width
+            plane[start:end] = samples
+            return
+
+        # Orientation 6 is the stored raster rotated 90 degrees clockwise.
+        # Stored (x, y) becomes corrected (row=x, column=height-1-y).  A strip
+        # contributes one reversed run to every corrected row.
+        width = self.width
+        height = self.height
+        column_start = height - (first_row + row_count)
+        column = bytearray(row_count)
+        row_starts = [row * width for row in range(row_count)]
+        for x in range(width):
+            # The destination run is in reverse stored-row order.  Reuse one
+            # small buffer instead of allocating a bytes object per column.
+            for position, source_row in enumerate(range(row_count - 1, -1, -1)):
+                column[position] = samples[row_starts[source_row] + x]
+            destination = x * height + column_start
+            plane[destination:destination + row_count] = column
+
+    def row_bytes(self, row):
+        start = row * self.corrected_width
+        return bytes(self.mmap[start:start + self.corrected_width])
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self.mmap is not None:
+            self.mmap.close()
+            self.mmap = None
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+
+
+class _StripIntervalIndex:
+    """Sorted one-dimensional index for strip-range overlap queries."""
+
+    __slots__ = ('ranges', 'starts', 'by_identity', 'prefix_max_index')
+
+    def __init__(self, ranges):
+        # Zero-length declared ranges are themselves invalid and are reported
+        # when their own strip is validated; they cannot overlap byte ranges.
+        self.ranges = sorted(
+            [item for item in ranges if item[1] > 0],
+            key=lambda item: (item[0], item[1], item[2], item[3]))
+        self.starts = [item[0] for item in self.ranges]
+        self.by_identity = {
+            (page, strip): index
+            for index, (_offset, _count, page, strip) in enumerate(self.ranges)
+        }
+        prefix_max_index = []
+        best_index = -1
+        best_end = -1
+        for index, (offset, count, _page, _strip) in enumerate(self.ranges):
+            end = offset + count
+            if end > best_end:
+                best_end = end
+                best_index = index
+            prefix_max_index.append(best_index)
+        self.prefix_max_index = prefix_max_index
+
+    def overlapping_other(self, page, strip, start, end):
+        position = self.by_identity.get((page, strip))
+        if position is None:
+            return None
+        left = bisect.bisect_left(self.starts, start)
+        right = bisect.bisect_right(self.starts, start)
+
+        # Another interval beginning at the same offset.
+        if right - left > 1:
+            other_position = left if position != left else left + 1
+            return self.ranges[other_position]
+
+        # Intervals beginning earlier can overlap only if their end passes
+        # this interval's start; the prefix maximum finds one in O(1).
+        if left > 0:
+            earlier_max = self.prefix_max_index[left - 1]
+            other_offset, other_count, _page, _strip = self.ranges[earlier_max]
+            if other_offset + other_count > start:
+                return self.ranges[earlier_max]
+
+        # The first later start is the only candidate needed by start order.
+        if right < len(self.ranges) and self.ranges[right][0] < end:
+            return self.ranges[right]
+        return None
+
+
+class TIFFReel:
+    """Read and deliver a bounded multi-face Classic TIFF scan reel.
+
+    The source is a random-access callable ``read_at(offset, count)`` and
+    ``length`` is the stable source length.  Directory metadata is parsed in
+    the constructor; strip pixels are only read by :meth:`check` and
+    :meth:`deliver`.
+    """
+
+    def __init__(self, read_at, length, scratch):
+        if not callable(read_at) and hasattr(read_at, 'read_at'):
+            read_at = read_at.read_at
+        self._read_at = read_at
+        self.length = int(length)
+        if self.length < 0:
+            raise ValueError('TIFF source length must be non-negative')
+        self._scratch = os.fspath(scratch)
+        os.makedirs(self._scratch, exist_ok=True)
+
+        pages, protected = self._parse_directories()
+        pages.sort(key=lambda page: page.number)
+        self._pages = tuple(pages)
+        self.pages = tuple(page.number for page in self._pages)
+        self._page_by_number = {page.number: page for page in self._pages}
+        self._page_total = self._pages[0].total if self._pages else 0
+        self._protected_intervals = tuple(protected)
+        self._profile_cache = {}
+        self._strip_array_cache = {}
+
+    # ------------------------------------------------------------- source I/O
+    def _read_exact(self, offset, size):
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise InvalidTIFF('invalid TIFF offset', code='directory')
+        if not isinstance(size, int) or size < 0:
+            raise InvalidTIFF('invalid TIFF read size', code='directory')
+        result = bytearray()
+        position = offset
+        while len(result) < size:
+            wanted = min(size - len(result), TIFF_READ_CHUNK)
+            part = self._read_at(position, wanted)
+            if not part:
+                raise InvalidTIFF(
+                    f'truncated TIFF at offset {position}', code='directory')
+            if len(part) > wanted:
+                part = part[:wanted]
+            result.extend(part)
+            position += len(part)
+        return bytes(result)
+
+    def _read_strip_bytes(self, page_number, strip_index, offset, count):
+        try:
+            return self._read_exact(offset, count)
+        except InvalidTIFF as exc:
+            raise InvalidTIFF(
+                f'strip {strip_index} is truncated',
+                code='strip_data', page=page_number, strip=strip_index) from exc
+
+    # ----------------------------------------------------------- directories
+    def _directory_error(self, message):
+        raise InvalidTIFF(message, code='directory')
+
+    def _parse_directories(self):
+        header = self._read_exact(0, 8)
+        if header[:2] == b'II':
+            endian = '<'
+        elif header[:2] == b'MM':
+            endian = '>'
+        else:
+            self._directory_error('bad TIFF header signature')
+
+        magic, = struct.unpack(endian + 'H', header[2:4])
+        if magic != 42:
+            self._directory_error('bad TIFF magic number')
+        first_ifd, = struct.unpack(endian + 'I', header[4:8])
+        if first_ifd == 0 or first_ifd < 8:
+            self._directory_error('invalid first IFD offset')
+
+        pages = []
+        protected = [(0, 8)]
+        seen_offsets = set()
+        ifd_offset = first_ifd
+
+        while ifd_offset != 0:
+            if ifd_offset in seen_offsets:
+                self._directory_error('cyclic TIFF IFD chain')
+            seen_offsets.add(ifd_offset)
+
+            count_bytes = self._read_exact(ifd_offset, 2)
+            entry_count, = struct.unpack(endian + 'H', count_bytes)
+            if not 1 <= entry_count <= TIFF_MAX_IFD_ENTRIES:
+                self._directory_error('IFD entry count is out of range')
+
+            block_size = 2 + 12 * entry_count + 4
+            block = self._read_exact(ifd_offset, block_size)
+            protected.append((ifd_offset, ifd_offset + block_size))
+
+            entries = []
+            tags_seen = set()
+            for index in range(entry_count):
+                base = 2 + index * 12
+                tag, field_type, field_count = struct.unpack_from(
+                    endian + 'HHI', block, base)
+                value = block[base + 8:base + 12]
+                if tag in tags_seen:
+                    self._directory_error(f'duplicate IFD tag {tag}')
+                tags_seen.add(tag)
+                entry = _IFDEntry(tag, field_type, field_count, value)
+                entries.append(entry)
+
+                data_size = entry.data_size
+                if data_size is not None and data_size > 4:
+                    value_offset = entry.value_offset(endian)
+                    if value_offset + data_size > self.length:
+                        self._directory_error(
+                            f'IFD tag {tag} value is truncated')
+                    protected.append(
+                        (value_offset, value_offset + data_size))
+
+            next_offset, = struct.unpack_from(
+                endian + 'I', block, 2 + 12 * entry_count)
+
+            page_entries = {entry.tag: entry for entry in entries}
+            page_entry = page_entries.get(TIFF_TAG_PAGE_NUMBER)
+            if page_entry is None or page_entry.type != 3 or page_entry.count != 2:
+                self._directory_error('missing or invalid PageNumber tag')
+            page_number, page_total = struct.unpack(
+                endian + 'HH', page_entry.value)
+            if not 2 <= page_total <= TIFF_MAX_FACES or page_total % 2:
+                self._directory_error('PageNumber total must be an even 2..32')
+            if page_number >= page_total:
+                self._directory_error('PageNumber page is outside its total')
+            if any(page.number == page_number for page in pages):
+                self._directory_error(f'duplicate PageNumber {page_number}')
+            if pages and pages[0].total != page_total:
+                self._directory_error('PageNumber totals are inconsistent')
+
+            pages.append(_PageRecord(
+                number=page_number,
+                total=page_total,
+                ifd_offset=ifd_offset,
+                endian=endian,
+                entries=tuple(entries),
+                by_tag=page_entries))
+
+            if next_offset == 0:
+                break
+            if next_offset in seen_offsets:
+                self._directory_error('cyclic TIFF IFD chain')
+            ifd_offset = next_offset
+
+        if not 2 <= len(pages) <= TIFF_MAX_FACES or len(pages) % 2:
+            self._directory_error(
+                'TIFF reel must contain an even number of 2..32 faces')
+        return pages, protected
+
+    # -------------------------------------------------------------- profiles
+    def _profile_error(self, page, message):
+        raise InvalidTIFF(
+            f'unsupported TIFF profile for page {page.number}: {message}',
+            code='profile', page=page.number)
+
+    def _scalar_tag(self, page, tag, *, allowed_types=(3,), default=None):
+        entry = page.by_tag.get(tag)
+        if entry is None:
+            if default is not None:
+                return default
+            self._profile_error(page, f'missing tag {tag}')
+        if entry.count != 1 or entry.type not in allowed_types:
+            self._profile_error(page, f'tag {tag} has an unsupported field')
+        if entry.type == 3:
+            return struct.unpack(page.endian + 'H', entry.value[:2])[0]
+        if entry.type == 4:
+            return struct.unpack(page.endian + 'I', entry.value)[0]
+        if entry.type == 1:
+            return entry.value[0]
+        self._profile_error(page, f'tag {tag} has an unsupported type')
+
+    def _integer_array(self, page, tag):
+        entry = page.by_tag.get(tag)
+        if entry is None:
+            self._profile_error(page, f'missing tag {tag}')
+        if entry.type == 3:
+            item_size = 2
+        elif entry.type == 4:
+            item_size = 4
+        else:
+            self._profile_error(page, f'tag {tag} must be SHORT or LONG array')
+
+        data_size = entry.count * item_size
+        if data_size <= 4:
+            data = entry.value[:data_size]
+        else:
+            offset = entry.value_offset(page.endian)
+            try:
+                data = self._read_exact(offset, data_size)
+            except InvalidTIFF as exc:
+                if exc.code == 'directory':
+                    self._profile_error(
+                        page, f'tag {tag} value array is unreadable')
+                raise
+        if len(data) != data_size:
+            self._profile_error(page, f'tag {tag} array is truncated')
+        return tuple(struct.unpack(
+            page.endian + ('H' if entry.type == 3 else 'I') * entry.count,
+            data))
+
+    def _strip_arrays(self, page):
+        cached = self._strip_array_cache.get(page.number)
+        if cached is not None:
+            return cached
+        offsets = self._integer_array(page, TIFF_TAG_STRIP_OFFSETS)
+        byte_counts = self._integer_array(page, TIFF_TAG_STRIP_BYTE_COUNTS)
+        cached = (offsets, byte_counts)
+        self._strip_array_cache[page.number] = cached
+        return cached
+
+    def _profile(self, page):
+        cached = self._profile_cache.get(page.number)
+        if cached is not None:
+            return cached
+
+        width = self._scalar_tag(
+            page, TIFF_TAG_WIDTH, allowed_types=(3, 4))
+        height = self._scalar_tag(
+            page, TIFF_TAG_LENGTH, allowed_types=(3, 4))
+        if not 1 <= width <= TIFF_MAX_TIFF_SIDE:
+            self._profile_error(page, 'width must be 1..2048')
+        if not 1 <= height <= TIFF_MAX_TIFF_SIDE:
+            self._profile_error(page, 'height must be 1..2048')
+
+        bits = self._scalar_tag(page, TIFF_TAG_BITS_PER_SAMPLE)
+        if bits != 8:
+            self._profile_error(page, 'only 8-bit samples are supported')
+        photometric = self._scalar_tag(page, TIFF_TAG_PHOTOMETRIC)
+        if photometric != 1:
+            self._profile_error(page, 'only PhotometricInterpretation=1')
+        samples_per_pixel = self._scalar_tag(page, TIFF_TAG_SAMPLES_PER_PIXEL)
+        if samples_per_pixel != 1:
+            self._profile_error(page, 'only single-channel strips are supported')
+        rows_per_strip = self._scalar_tag(
+            page, TIFF_TAG_ROWS_PER_STRIP, allowed_types=(3, 4))
+        if not 1 <= rows_per_strip <= TIFF_MAX_ROWS_PER_STRIP:
+            self._profile_error(page, 'RowsPerStrip must be 1..64')
+
+        compression = self._scalar_tag(page, TIFF_TAG_COMPRESSION)
+        if compression not in (1, 8):
+            self._profile_error(page, 'only compression 1 or 8 is supported')
+        orientation = self._scalar_tag(
+            page, TIFF_TAG_ORIENTATION, default=1)
+        if orientation not in (1, 6):
+            self._profile_error(page, 'only Orientation 1 or 6 is supported')
+        predictor = self._scalar_tag(
+            page, TIFF_TAG_PREDICTOR, default=1)
+        if predictor != 1:
+            self._profile_error(page, 'only Predictor default or 1 is supported')
+        sample_format = self._scalar_tag(
+            page, TIFF_TAG_SAMPLE_FORMAT, default=1)
+        if sample_format != 1:
+            self._profile_error(page, 'only unsigned integer samples are supported')
+        planar_configuration = self._scalar_tag(
+            page, TIFF_TAG_PLANAR_CONFIGURATION, default=1)
+        if planar_configuration != 1:
+            self._profile_error(page, 'only chunky single-plane samples are supported')
+
+        offsets, byte_counts = self._strip_arrays(page)
+        strip_count = (height + rows_per_strip - 1) // rows_per_strip
+        if len(offsets) != strip_count or len(byte_counts) != strip_count:
+            self._profile_error(page, 'strip array count does not match geometry')
+
+        profile = _Profile(
+            width=width,
+            height=height,
+            rows_per_strip=rows_per_strip,
+            compression=compression,
+            orientation=orientation,
+            predictor=predictor,
+            offsets=offsets,
+            byte_counts=byte_counts,
+            strip_count=strip_count)
+        self._profile_cache[page.number] = profile
+        return profile
+
+    def _all_strip_ranges(self):
+        ranges = []
+        for page in self._pages:
+            try:
+                offsets, byte_counts = self._strip_arrays(page)
+            except InvalidTIFF:
+                # A non-selected face with unreadable arrays cannot contribute
+                # a usable conflict interval.
+                continue
+            for strip_index, (offset, count) in enumerate(
+                    zip(offsets, byte_counts)):
+                ranges.append((offset, count, page.number, strip_index))
+        return tuple(ranges)
+
+    def _check_strip_range(self, page_number, strip_index, offset, count,
+                           strip_index_index):
+        end = offset + count
+        if count > TIFF_MAX_STRIP_BYTES:
+            raise InvalidTIFF(
+                f'strip {strip_index} exceeds 136 KiB',
+                code='strip_data', page=page_number, strip=strip_index)
+        if end > self.length:
+            raise InvalidTIFF(
+                f'strip {strip_index} extends beyond the source',
+                code='strip_data', page=page_number, strip=strip_index)
+
+        for start, interval_end in self._protected_intervals:
+            if offset < interval_end and start < end:
+                raise InvalidTIFF(
+                    f'strip {strip_index} overlaps a header, directory, '
+                    'or field-value interval',
+                    code='strip_data', page=page_number, strip=strip_index)
+
+        other = strip_index_index.overlapping_other(
+            page_number, strip_index, offset, end)
+        if other is not None:
+            _other_offset, _other_count, other_page, other_strip = other
+            raise InvalidTIFF(
+                f'strip {strip_index} overlaps strip '
+                f'{other_strip} of page {other_page}',
+                code='strip_data', page=page_number, strip=strip_index)
+
+    @staticmethod
+    def _decode_strip(blob, expected_samples, compression, page_number,
+                      strip_index):
+        if compression == 1:
+            if len(blob) != expected_samples:
+                raise InvalidTIFF(
+                    f'strip {strip_index} has the wrong sample count',
+                    code='strip_data', page=page_number, strip=strip_index)
+            return blob
+
+        decompressor = zlib.decompressobj()
+        try:
+            raw = decompressor.decompress(blob, expected_samples)
+            if decompressor.unconsumed_tail:
+                raise InvalidTIFF(
+                    f'strip {strip_index} contains too many samples',
+                    code='strip_data', page=page_number, strip=strip_index)
+            trailing = decompressor.flush()
+        except zlib.error as exc:
+            raise InvalidTIFF(
+                f'strip {strip_index} has an invalid zlib stream or checksum',
+                code='strip_data', page=page_number, strip=strip_index) from exc
+
+        if (not decompressor.eof or decompressor.unused_data or
+                decompressor.unconsumed_tail or trailing or
+                len(raw) != expected_samples):
+            raise InvalidTIFF(
+                f'strip {strip_index} does not contain one complete zlib '
+                'stream with the exact sample count',
+                code='strip_data', page=page_number, strip=strip_index)
+        return raw
+
+    def _load_face(self, page_number, *, spill):
+        page = self._page_by_number.get(page_number)
+        if page is None:
+            raise InvalidTIFF(
+                f'missing TIFF page {page_number}',
+                code='missing_face', page=page_number)
+        profile = self._profile(page)
+        strip_interval_index = _StripIntervalIndex(self._all_strip_ranges())
+        plane = None
+        if spill:
+            plane = _ScratchPlane(
+                self._scratch, page_number, profile.width, profile.height,
+                profile.orientation)
+        try:
+            for strip_index in range(profile.strip_count):
+                first_row = strip_index * profile.rows_per_strip
+                row_count = min(profile.rows_per_strip, profile.height - first_row)
+                expected_samples = profile.width * row_count
+                offset = profile.offsets[strip_index]
+                byte_count = profile.byte_counts[strip_index]
+
+                self._check_strip_range(
+                    page_number, strip_index, offset, byte_count,
+                    strip_interval_index)
+                blob = self._read_strip_bytes(
+                    page_number, strip_index, offset, byte_count)
+                samples = self._decode_strip(
+                    blob, expected_samples, profile.compression,
+                    page_number, strip_index)
+                if len(samples) != expected_samples:
+                    raise InvalidTIFF(
+                        f'strip {strip_index} has the wrong sample count',
+                        code='strip_data', page=page_number,
+                        strip=strip_index)
+                if plane is not None:
+                    plane.write_strip(strip_index, first_row, row_count, samples)
+            return profile, plane
+        except BaseException:
+            if plane is not None:
+                plane.close()
+            raise
+
+    # --------------------------------------------------------------- public
+    def check(self, page):
+        """Validate every strip of one zero-based PageNumber.
+
+        Returns the corrected ``(width, height)``.  No pixel plane is retained
+        after the call.
+        """
+        profile, _plane = self._load_face(page, spill=False)
+        return profile.corrected_width, profile.corrected_height
+
+    def deliver(self, sheet, emit):
+        """Deliver one zero-based paper as paired corrected grayscale rows."""
+        if isinstance(sheet, bool) or not isinstance(sheet, int):
+            raise TypeError('sheet must be an integer')
+        sheet_count = self._page_total // 2
+        if sheet < 0 or sheet >= sheet_count:
+            raise ValueError(f'sheet {sheet} is outside the reel')
+
+        front_page = 2 * sheet
+        back_page = front_page + 1
+
+        with contextlib.ExitStack() as stack:
+            front_profile, front_plane = self._load_face(
+                front_page, spill=True)
+            stack.callback(front_plane.close)
+            back_profile, back_plane = self._load_face(
+                back_page, spill=True)
+            stack.callback(back_plane.close)
+
+            if (front_profile.corrected_width != back_profile.corrected_width or
+                    front_profile.corrected_height != back_profile.corrected_height):
+                raise InvalidTIFF(
+                    'front and back corrected dimensions differ',
+                    code='shape', page=back_page)
+
+            width = front_profile.corrected_width
+            height = front_profile.corrected_height
+            for row in range(height):
+                emit(row, front_plane.row_bytes(row), back_plane.row_bytes(row))
+            return width, height
