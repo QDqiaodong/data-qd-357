@@ -10,3 +10,37 @@ python3 -B demo.py
 ```
 
 The demo decodes a temporary file and prints `3x5 grayscale pixels: [10, 20, 30, 20, 25, 30, 40, 20, 25, 50, 20, 30, 52, 25, 35]`, then rejects a truncated copy.
+
+## Revisioned proof store
+
+`ProofStore.create(directory, stream)` builds revision 0 from a whole-image
+PNG in an empty directory (each side at most 2048); `ProofStore.open(directory)`
+reopens the same job. All library and working files live inside the job
+directory and carry the `proof.` prefix.
+
+`apply(rect, stream, *, before_publish=None)` replaces the grayscale bytes of
+a non-empty in-image half-open rectangle `(left, top, right, bottom)` whose
+width and height never exceed 64. The PNG must match the window exactly; bad
+PNGs raise `InvalidPNG` (CRC failures mention `CRC`), while dimension or
+rectangle problems raise `ValueError`, and neither advances the revision.
+Byte-identical commits still consume a revision number. The optional
+`before_publish` callback runs after validation, once writing has started but
+while the new revision is still invisible; raising from it cancels the commit.
+
+`view()` pins the revision current at call time and exposes `revision`,
+`read(rect)` (row-major raw grayscale bytes), `reusable(rect)` and `close()`.
+A window is not reusable when any successful commit between the view's
+revision and the current revision actually changed a pixel inside it;
+out-of-window changes, uncommitted writes and original-value rewrites do not
+count. At most two views need be open at once. `compact()` reclaims history
+that no open view still needs while preserving every open view's pixels and
+reuse conclusions. A job accepts at most 768 successful commits.
+
+Revisions are published through an atomic metadata rename; the full-size
+pixel file is memory mapped and updated in place, and per-window delta and
+pinned-baseline records hold historical bytes. If a writer is terminated
+after the pixel flush but before publication, reopening rolls the unfinished
+commit back so the old revision remains visible; after a successful return,
+reopening always shows the complete new revision. When every rescan stays in
+one 64×64 window the job's logical size never exceeds 6 MiB, and a single
+`read` or `reusable` adds under 384 KiB of Python heap per `tracemalloc`.
