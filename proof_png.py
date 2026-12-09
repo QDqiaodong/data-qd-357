@@ -14,6 +14,8 @@ import contextlib
 import json
 import mmap
 import os
+import re
+import stat
 import struct
 import tempfile
 import threading
@@ -1362,3 +1364,423 @@ class TIFFReel:
             for row in range(height):
                 emit(row, front_plane.row_bytes(row), back_plane.row_bytes(row))
             return width, height
+
+
+# ---------------------------------------------------------------------------
+# Durable continuous-feed press queue
+# ---------------------------------------------------------------------------
+
+PRESS_MAGIC = 'PRESSQ01'
+PRESS_META_NAME = 'press.meta'
+PRESS_META_TMP = 'press.tmpmeta'
+PRESS_LOCK_NAME = 'press.lock'
+PRESS_BAND_PREFIX = 'press.b'
+PRESS_TMP_PREFIX = 'press.tmp'
+
+PRESS_MAX_JOBS = 16
+PRESS_NAME_MAX = 32
+PRESS_BAND_ROWS = 32
+PRESS_MAX_BANDS_PER_RUN = 64
+PRESS_MAX_SIDE = MAX_SIDE
+
+# Raw sample bytes of jobs whose rows have not yet been durably confirmed by
+# the queue.  Confirmed prefixes are physically reclaimed, so this is also the
+# maximum payload the directory has to hold at a stable checkpoint.
+PRESS_UNCONFIRMED_LIMIT = 6 * 1024 * 1024
+# Hard logical-size budget for every file (and temporary file) in the queue
+# directory from create() return onwards.
+PRESS_DIRECTORY_LIMIT = 65 * 100 * 1024  # 6.5 MiB
+
+_PRESS_NAME_RE = re.compile(r'[A-Za-z0-9-]{1,%d}\Z' % PRESS_NAME_MAX)
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError('short write to queue file')
+        view = view[written:]
+
+
+class PressQueue:
+    """Durable queue of grayscale PNG proofs for one continuous paper press.
+
+    Jobs are submitted through :meth:`submit` as decoded raw grayscale bands
+    stored inside the queue directory.  Metadata is published with an atomic
+    rename; a job only becomes visible once every band file is durable and the
+    metadata commit is on disk.
+
+    :meth:`run` reconciles the queue's durable row counters with the press's
+    own ``progress`` before sending anything, so a process killed after the
+    press accepted a band but before the queue recorded it resumes from the
+    real press position without reprinting.
+    """
+
+    def __init__(self, directory, create):
+        self._dir = os.fspath(directory)
+        if not os.path.isdir(self._dir):
+            raise FileNotFoundError(f'no such queue directory: {self._dir}')
+        self._lock = threading.RLock()
+        self._closed = False
+        self._lock_fd = os.open(
+            os.path.join(self._dir, PRESS_LOCK_NAME),
+            os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            import fcntl
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+            if create:
+                self._meta = {'magic': PRESS_MAGIC, 'next_id': 1, 'jobs': []}
+                self._publish_meta()
+                self._sweep_temporaries()
+            else:
+                self._load_meta()
+                self._recover_files()
+            # The caller guarantees one live operator per queue; the lock is
+            # only used to serialize open/create initialization, matching the
+            # rest of this module.  Release it so a reopened instance in the
+            # same process (after a forked worker exits) is never blocked.
+            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+        except BaseException:
+            os.close(self._lock_fd)
+            raise
+
+    # ------------------------------------------------------------------ open
+    @classmethod
+    def create(cls, directory):
+        """Create a queue in an existing, empty directory."""
+        path = os.fspath(directory)
+        if not os.path.isdir(path):
+            raise FileNotFoundError(f'no such directory: {path}')
+        if os.listdir(path):
+            raise ValueError('PressQueue.create requires an empty directory')
+        return cls(path, True)
+
+    @classmethod
+    def open(cls, directory):
+        """Reopen an existing press queue."""
+        return cls(os.fspath(directory), False)
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            os.close(self._lock_fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _require_open(self):
+        if self._closed:
+            raise ValueError('press queue is closed')
+
+    # ------------------------------------------------------------- metadata
+    def _meta_path(self):
+        return os.path.join(self._dir, PRESS_META_NAME)
+
+    def _load_meta(self):
+        try:
+            with open(self._meta_path(), 'rb') as handle:
+                meta = json.loads(handle.read())
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f'no press queue metadata in {self._dir}') from exc
+        if not isinstance(meta, dict) or meta.get('magic') != PRESS_MAGIC \
+                or not isinstance(meta.get('jobs'), list) \
+                or not isinstance(meta.get('next_id'), int):
+            raise ValueError('press queue metadata is corrupt')
+        for job in meta['jobs']:
+            if not all(key in job for key in ('id', 'name', 'w', 'h',
+                                              'urgent', 'confirmed')):
+                raise ValueError('press queue metadata is corrupt')
+        self._meta = meta
+
+    def _publish_meta(self):
+        data = json.dumps(self._meta, separators=(',', ':')).encode('ascii')
+        tmp_path = os.path.join(self._dir, PRESS_META_TMP)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp_path, self._meta_path())
+        self._fsync_directory()
+
+    def _fsync_directory(self):
+        fd = os.open(self._dir, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    # ------------------------------------------------------------- band files
+    def _band_path(self, job_id, band_index):
+        return os.path.join(
+            self._dir, f'{PRESS_BAND_PREFIX}{job_id}.{band_index}')
+
+    @staticmethod
+    def _band_count(height):
+        return (height + PRESS_BAND_ROWS - 1) // PRESS_BAND_ROWS
+
+    def _sweep_temporaries(self):
+        for name in os.listdir(self._dir):
+            if name.startswith(PRESS_TMP_PREFIX):
+                try:
+                    os.unlink(os.path.join(self._dir, name))
+                except FileNotFoundError:
+                    pass
+
+    def _recover_files(self):
+        """Remove intake leftovers and band files already durably confirmed.
+
+        A submit that died before the metadata commit leaves band files whose
+        job id is absent from the metadata; a confirm that published metadata
+        before unlinking its band leaves the now-obsolete band behind.  Both
+        are safe to remove because reconciliation anchors on the press's
+        independent progress.
+        """
+        self._sweep_temporaries()
+        referenced = {job['id']: job for job in self._meta['jobs']}
+        for name in os.listdir(self._dir):
+            if not name.startswith(PRESS_BAND_PREFIX):
+                continue
+            body = name[len(PRESS_BAND_PREFIX):]
+            if '.' not in body:
+                continue
+            id_text, band_text = body.split('.', 1)
+            if not id_text.isdigit() or not band_text.isdigit():
+                continue
+            job_id, band_index = int(id_text), int(band_text)
+            path = os.path.join(self._dir, name)
+            job = referenced.get(job_id)
+            if job is None:
+                self._unlink_quiet(path)
+                continue
+            band_end = min((band_index + 1) * PRESS_BAND_ROWS, job['h'])
+            if band_end <= job['confirmed']:
+                self._unlink_quiet(path)
+        self._fsync_directory()
+
+    @staticmethod
+    def _unlink_quiet(path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+    def _remove_job_band_files(self, job_id):
+        prefix = f'{PRESS_BAND_PREFIX}{job_id}.'
+        for name in os.listdir(self._dir):
+            if name.startswith(prefix):
+                self._unlink_quiet(os.path.join(self._dir, name))
+
+    def _reclaim_confirmed_bands(self, job, confirmed):
+        """Unlink band files fully covered by ``confirmed`` rows."""
+        prefix = f'{PRESS_BAND_PREFIX}{job["id"]}.'
+        for name in os.listdir(self._dir):
+            if not name.startswith(prefix):
+                continue
+            band_text = name[len(prefix):]
+            if not band_text.isdigit():
+                continue
+            band_index = int(band_text)
+            band_end = min((band_index + 1) * PRESS_BAND_ROWS, job['h'])
+            if band_end <= confirmed:
+                self._unlink_quiet(os.path.join(self._dir, name))
+        self._fsync_directory()
+
+    def _confirm(self, job, confirmed):
+        """Durably advance one job's confirmed-row counter and reclaim bands."""
+        if isinstance(confirmed, bool) or not isinstance(confirmed, int):
+            raise TypeError('printer progress must be an integer row count')
+        if not 0 <= confirmed <= job['h']:
+            raise ValueError(
+                f'printer progress {confirmed} is outside job {job["name"]} '
+                f'height {job["h"]}')
+        job['confirmed'] = confirmed
+        self._publish_meta()
+        self._reclaim_confirmed_bands(job, confirmed)
+
+    def _unconfirmed_bytes(self):
+        return sum((job['h'] - job['confirmed']) * job['w']
+                   for job in self._meta['jobs'])
+
+    # ---------------------------------------------------------------- submit
+    def submit(self, name, stream, *, urgent=False):
+        """Durably accept one PNG proof into the queue.
+
+        ``stream`` only needs ``read(n)`` and may return short reads; the PNG
+        is decoded with :func:`decode`, including its format, CRC and limit
+        errors.  Returns ``None`` on success.  The caller keeps ownership of
+        the stream and may close it once this returns (or raises).
+        """
+        self._require_open()
+        if not isinstance(name, str) or _PRESS_NAME_RE.fullmatch(name) is None:
+            raise ValueError(
+                'name must be 1..32 ASCII letters, digits or hyphens')
+        with self._lock:
+            jobs = self._meta['jobs']
+            if len(jobs) >= PRESS_MAX_JOBS:
+                raise ValueError(
+                    f'press queue is limited to {PRESS_MAX_JOBS} jobs')
+            if any(job['name'] == name for job in jobs):
+                raise ValueError(f'duplicate job name: {name!r}')
+
+            raster = decode(stream)
+            width, height = raster.width, raster.height
+            if width > PRESS_MAX_SIDE or height > PRESS_MAX_SIDE:
+                raise ValueError('PNG side exceeds the 2048 pixel limit')
+
+            pending = self._unconfirmed_bytes() + len(raster.pixels)
+            if pending > PRESS_UNCONFIRMED_LIMIT:
+                raise BufferError(
+                    f'unconfirmed payload would be {pending} bytes, '
+                    f'exceeding the {PRESS_UNCONFIRMED_LIMIT} byte limit')
+
+            job_id = self._meta['next_id']
+            record = {
+                'id': job_id,
+                'name': name,
+                'w': width,
+                'h': height,
+                'urgent': bool(urgent),
+                'confirmed': 0,
+            }
+            try:
+                self._write_job_bands(job_id, width, height, raster.pixels)
+                self._fsync_directory()
+                jobs.append(record)
+                self._meta['next_id'] = job_id + 1
+                self._publish_meta()
+            except BaseException:
+                if record in jobs:
+                    jobs.remove(record)
+                self._meta['next_id'] = job_id
+                self._remove_job_band_files(job_id)
+                raise
+        return None
+
+    def _write_job_bands(self, job_id, width, height, pixels):
+        for band_index in range(self._band_count(height)):
+            first_row = band_index * PRESS_BAND_ROWS
+            row_count = min(PRESS_BAND_ROWS, height - first_row)
+            payload = pixels[first_row * width:(first_row + row_count) * width]
+            path = self._band_path(job_id, band_index)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            try:
+                _write_all(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    # ------------------------------------------------------------------ jobs
+    def jobs(self):
+        """Return ``((name, confirmed_rows, height), ...)`` in intake order.
+
+        Completed jobs are retained and their names stay reserved.
+        ``confirmed_rows`` counts only rows the queue has durably confirmed.
+        """
+        self._require_open()
+        with self._lock:
+            return tuple((job['name'], job['confirmed'], job['h'])
+                         for job in self._meta['jobs'])
+
+    # ------------------------------------------------------------------- run
+    def _reconcile(self, device):
+        """Adopt the press's independent progress for every queued job."""
+        for job in self._meta['jobs']:
+            progress = device.progress(job['name'])
+            if isinstance(progress, bool) or not isinstance(progress, int):
+                raise TypeError('device.progress must return an integer')
+            if progress < 0 or progress > job['h']:
+                raise ValueError(
+                    f'device progress {progress} for {job["name"]} is outside '
+                    f'0..{job["h"]}')
+            if progress != job['confirmed']:
+                self._confirm(job, progress)
+
+    def _select_job(self):
+        jobs = self._meta['jobs']
+        # A job the press has already started must be finished first, even if
+        # the queue never recorded its first band and even when a newer
+        # urgent job is waiting.
+        for job in jobs:
+            if 0 < job['confirmed'] < job['h']:
+                return job
+        # Nothing is on paper: urgent jobs first, ties broken by intake order.
+        for job in jobs:
+            if job['urgent'] and job['confirmed'] < job['h']:
+                return job
+        for job in jobs:
+            if job['confirmed'] < job['h']:
+                return job
+        return None
+
+    def _read_band(self, job, band_index, byte_count):
+        path = self._band_path(job['id'], band_index)
+        with open(path, 'rb') as handle:
+            data = handle.read()
+        if len(data) != byte_count:
+            raise ValueError(
+                f'queue band file for {job["name"]} band {band_index} is '
+                f'incomplete: {len(data)} != {byte_count}')
+        return data
+
+    def run(self, device, max_bands):
+        """Reconcile with the press and send at most ``max_bands`` new bands.
+
+        Returns the number of bands sent in this call whose acceptance was
+        acknowledged.  ``max_bands`` in 0..64; ``0`` only reconciles.  Any
+        ``OSError`` from the device is propagated unchanged and sending stops;
+        bands the queue has not durably confirmed are resolved by the next
+        reconciliation.
+        """
+        self._require_open()
+        if isinstance(max_bands, bool) or not isinstance(max_bands, int):
+            raise TypeError('max_bands must be an integer')
+        if not 0 <= max_bands <= PRESS_MAX_BANDS_PER_RUN:
+            raise ValueError('max_bands must be in 0..64')
+        with self._lock:
+            self._reconcile(device)
+            sent = 0
+            while sent < max_bands:
+                job = self._select_job()
+                if job is None:
+                    break
+                confirmed = job['confirmed']
+                if confirmed % PRESS_BAND_ROWS != 0:
+                    raise ValueError(
+                        f'job {job["name"]} has a non-band-aligned confirmed '
+                        f'row count {confirmed}')
+                band_index = confirmed // PRESS_BAND_ROWS
+                y = band_index * PRESS_BAND_ROWS
+                row_count = min(PRESS_BAND_ROWS, job['h'] - y)
+                byte_count = row_count * job['w']
+                pixels = self._read_band(job, band_index, byte_count)
+                # Device OSErrors intentionally escape unwrapped: the caller
+                # receives the press's own exception and the next run reconciles
+                # whatever the press actually accepted.
+                total_rows = device.write(
+                    job['name'], y, job['w'], row_count, pixels)
+                self._confirm(job, total_rows)
+                sent += 1
+            return sent
+
+    # ------------------------------------------------------------- inspection
+    def directory_size(self):
+        """Logical size in bytes of every regular file currently in the dir."""
+        total = 0
+        for name in os.listdir(self._dir):
+            path = os.path.join(self._dir, name)
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+        return total

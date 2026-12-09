@@ -44,3 +44,44 @@ commit back so the old revision remains visible; after a successful return,
 reopening always shows the complete new revision. When every rescan stays in
 one 64×64 window the job's logical size never exceeds 6 MiB, and a single
 `read` or `reusable` adds under 384 KiB of Python heap per `tracemalloc`.
+
+## Durable continuous-feed press queue
+
+`PressQueue.create(directory)` creates a queue in an empty directory and
+`PressQueue.open(directory)` reopens it; all queue and temporary files live
+inside the directory with the `press.` prefix (`press.meta` is the atomically
+published JSON ledger, `press.lock` the initialization lock, and
+`press.b<id>.<band>` the raw 32-row band payloads).
+
+`submit(name, stream, *, urgent=False)` decodes one non-interlaced 8-bit gray
+PNG from a `read(n)` stream that may return short reads by reusing
+`decode` (same format, CRC, zlib and single-image errors); each side is at
+most 2048. `name` is 1–32 ASCII letters, digits or hyphens. A queue holds at
+most 16 jobs and names are unique for the life of the queue, including
+completed jobs; invalid names/dimensions, duplicates and overflow raise
+`ValueError`. The raw sample bytes of rows not yet durably confirmed by the
+queue total at most 6 MiB; exceeding it raises `BufferError` without changing
+existing jobs or order, and the limit frees as reconciliation confirms
+printed prefixes. Band files are fsynced and the ledger is published by atomic
+rename, so a killed submit never leaves a half job visible; orphans and
+temporaries are swept on open. The caller owns and closes the stream.
+
+`jobs()` returns `((name, confirmed_rows, height), ...)` in submission order,
+including completed jobs; `confirmed_rows` counts only ledger-durable rows.
+
+`run(device, max_bands)` first reconciles every job against the press's own
+`progress(name)` and durably adopts that count (unlinking the already printed
+band files), then sends at most `max_bands` (0–64; `0` only reconciles)
+bands through `device.write(name, y, width, height, pixels)` — 32 rows per
+band, a shorter final band, row-major raw bytes — and returns the number of
+bands acknowledged this call. A job the press has actually started but not
+finished is always completed first, even if the ledger never recorded its
+first band; otherwise urgent jobs precede normal ones and ties keep
+submission order. An `OSError` from the press propagates unchanged and stops
+sending; a band the press accepted but the queue did not durably record is
+picked up by the next reconciliation, so killing the process before or after
+the first band is accepted and reopening never loses a job, duplicates a
+band, or prints an urgent job ahead of an already-started normal job. At every
+point from `create` return the directory's logical file size (including
+transients and crash leftovers) stays within 6.5 MiB.
+
