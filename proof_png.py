@@ -1380,12 +1380,21 @@ PRESS_META_TMP = 'press.tmpmeta'
 PRESS_LOCK_NAME = 'press.lock'
 PRESS_BAND_PREFIX = 'press.b'
 PRESS_TMP_PREFIX = 'press.tmp'
+# Dual-press only: per-device call serialization locks and per-job intake
+# leases.  A lease file is flock(2)-locked while an operator is actively
+# sending the job; the kernel releases the lock when the process dies.
+PRESS_DEVLOCK_PREFIX = 'press.d.'
+PRESS_LEASE_PREFIX = 'press.l.'
 
 PRESS_MAX_JOBS = 16
 PRESS_NAME_MAX = 32
 PRESS_BAND_ROWS = 32
 PRESS_MAX_BANDS_PER_RUN = 64
 PRESS_MAX_SIDE = MAX_SIDE
+
+PRESS_STOCK_PLAIN = 'plain'
+PRESS_STOCK_COATED = 'coated'
+PRESS_STOCKS = (PRESS_STOCK_PLAIN, PRESS_STOCK_COATED)
 
 # Raw sample bytes of jobs whose rows have not yet been durably confirmed by
 # the queue.  Confirmed prefixes are physically reclaimed, so this is also the
@@ -1398,6 +1407,10 @@ PRESS_DIRECTORY_LIMIT = 65 * 100 * 1024  # 6.5 MiB
 _PRESS_NAME_RE = re.compile(r'[A-Za-z0-9-]{1,%d}\Z' % PRESS_NAME_MAX)
 
 
+def _valid_press_name(value):
+    return isinstance(value, str) and _PRESS_NAME_RE.fullmatch(value) is not None
+
+
 def _write_all(fd, data):
     view = memoryview(data)
     while view:
@@ -1408,61 +1421,99 @@ def _write_all(fd, data):
 
 
 class PressQueue:
-    """Durable queue of grayscale PNG proofs for one continuous paper press.
+    """Durable queue of grayscale PNG proofs for one or two paper presses.
 
     Jobs are submitted through :meth:`submit` as decoded raw grayscale bands
     stored inside the queue directory.  Metadata is published with an atomic
     rename; a job only becomes visible once every band file is durable and the
     metadata commit is on disk.
 
-    :meth:`run` reconciles the queue's durable row counters with the press's
-    own ``progress`` before sending anything, so a process killed after the
-    press accepted a band but before the queue recorded it resumes from the
-    real press position without reprinting.
+    A single-press queue uses :meth:`run`; a queue created with two named
+    presses uses :meth:`run_on`.  In the two-press layout every durable state
+    change is additionally guarded by a cross-process ``flock`` on
+    ``press.lock`` and by per-job lease files, so two intake processes and two
+    press processes may all work on the same directory at once.
+
+    :meth:`run`/:meth:`run_on` reconcile the queue's durable row counters with
+    the press's own ``progress`` before sending anything, so a process killed
+    after the press accepted a band but before the queue recorded it resumes
+    from the real press position without reprinting.
     """
 
-    def __init__(self, directory, create):
+    def __init__(self, directory, create, presses=None):
         self._dir = os.fspath(directory)
         if not os.path.isdir(self._dir):
             raise FileNotFoundError(f'no such queue directory: {self._dir}')
         self._lock = threading.RLock()
         self._closed = False
+        self._guard_fds = {}
         self._lock_fd = os.open(
             os.path.join(self._dir, PRESS_LOCK_NAME),
             os.O_RDWR | os.O_CREAT, 0o644)
         try:
             import fcntl
-            fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+            self._fcntl = fcntl
             if create:
-                self._meta = {'magic': PRESS_MAGIC, 'next_id': 1, 'jobs': []}
+                dual = self._validate_presses(presses)
+                self._meta = {
+                    'magic': PRESS_MAGIC,
+                    'next_id': 1,
+                    'jobs': [],
+                    'dual': dual,
+                }
+                if dual:
+                    self._meta['presses'] = list(presses)
+                # Serialize creators against a concurrently opening operator.
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
                 self._publish_meta()
                 self._sweep_temporaries()
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
             else:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
                 self._load_meta()
                 self._recover_files()
-            # The caller guarantees one live operator per queue; the lock is
-            # only used to serialize open/create initialization, matching the
-            # rest of this module.  Release it so a reopened instance in the
-            # same process (after a forked worker exits) is never blocked.
-            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            # The lock is not held open between calls: _guard() takes it for
+            # every critical section so independent processes on the same
+            # directory are serialized while threads inside this process rely
+            # on the in-process RLock.
         except BaseException:
             os.close(self._lock_fd)
             raise
 
+    @staticmethod
+    def _validate_presses(presses):
+        """Return ``True`` for a legal two-press layout, ``False`` for single."""
+        if presses is None:
+            return False
+        if (not isinstance(presses, (tuple, list)) or len(presses) != 2
+                or not all(_valid_press_name(name) for name in presses)
+                or presses[0] == presses[1]):
+            raise ValueError(
+                'presses must be two different device names of 1..32 ASCII '
+                'letters, digits or hyphens')
+        return True
+
     # ------------------------------------------------------------------ open
     @classmethod
-    def create(cls, directory):
-        """Create a queue in an existing, empty directory."""
+    def create(cls, directory, *, presses=None):
+        """Create a queue in an existing, empty directory.
+
+        With ``presses`` unset (or ``None``) the queue stays single-press and
+        works exactly as before.  With two distinct device names the queue
+        becomes a shared two-press queue whose device identity is fixed across
+        reopens; jobs then additionally carry a paper stock.
+        """
         path = os.fspath(directory)
         if not os.path.isdir(path):
             raise FileNotFoundError(f'no such directory: {path}')
         if os.listdir(path):
             raise ValueError('PressQueue.create requires an empty directory')
-        return cls(path, True)
+        return cls(path, True, presses=presses)
 
     @classmethod
     def open(cls, directory):
-        """Reopen an existing press queue."""
+        """Reopen an existing press queue, single- or two-press."""
         return cls(os.fspath(directory), False)
 
     def close(self):
@@ -1470,6 +1521,12 @@ class PressQueue:
             if self._closed:
                 return
             self._closed = True
+            for fd in self._guard_fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._guard_fds.clear()
             os.close(self._lock_fd)
 
     def __enter__(self):
@@ -1481,6 +1538,32 @@ class PressQueue:
     def _require_open(self):
         if self._closed:
             raise ValueError('press queue is closed')
+
+    @property
+    def _dual(self):
+        return bool(self._meta.get('dual'))
+
+    @contextlib.contextmanager
+    def _guard(self):
+        """Critical section across threads *and* local processes.
+
+        The RLock serializes operators inside this process (and makes the
+        section reentrant); the flock serializes every process that has the
+        queue directory open.  Band-file ``O_EXCL`` creation and lease locks
+        provide the finer-grained checks for the wait/claim races that cannot
+        be covered while a :meth:`run_on` call blocks inside ``write``.
+        """
+        self._require_open()
+        with self._lock:
+            fd = self._guard_fds.setdefault(
+                'global',
+                os.open(os.path.join(self._dir, PRESS_LOCK_NAME),
+                        os.O_RDWR | os.O_CREAT, 0o644))
+            self._fcntl.flock(fd, self._fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                self._fcntl.flock(fd, self._fcntl.LOCK_UN)
 
     # ------------------------------------------------------------- metadata
     def _meta_path(self):
@@ -1497,10 +1580,26 @@ class PressQueue:
                 or not isinstance(meta.get('jobs'), list) \
                 or not isinstance(meta.get('next_id'), int):
             raise ValueError('press queue metadata is corrupt')
-        for job in meta['jobs']:
-            if not all(key in job for key in ('id', 'name', 'w', 'h',
-                                              'urgent', 'confirmed')):
+        dual = bool(meta.get('dual'))
+        if dual:
+            presses = meta.get('presses')
+            if (not isinstance(presses, list) or len(presses) != 2
+                    or not all(_valid_press_name(name) for name in presses)
+                    or presses[0] == presses[1]):
                 raise ValueError('press queue metadata is corrupt')
+        required = ('id', 'name', 'w', 'h', 'urgent', 'confirmed')
+        for job in meta['jobs']:
+            if not all(key in job for key in required):
+                raise ValueError('press queue metadata is corrupt')
+            if dual:
+                if job.get('stock') not in PRESS_STOCKS:
+                    raise ValueError('press queue metadata is corrupt')
+                if job.get('owner') is not None \
+                        and job['owner'] not in meta['presses']:
+                    raise ValueError('press queue metadata is corrupt')
+            else:
+                job.setdefault('stock', PRESS_STOCK_PLAIN)
+                job.setdefault('owner', None)
         self._meta = meta
 
     def _publish_meta(self):
@@ -1539,6 +1638,64 @@ class PressQueue:
                 except FileNotFoundError:
                     pass
 
+    # --------------------------------------------------------------- leases
+    def _lease_path(self, job_id):
+        return os.path.join(
+            self._dir, f'{PRESS_LEASE_PREFIX}{job_id}')
+
+    def _devlock_path(self, press):
+        return os.path.join(
+            self._dir, f'{PRESS_DEVLOCK_PREFIX}{press}')
+
+    def _lease_is_live(self, path):
+        """A lease is live while its holder process keeps its flock.
+
+        Opening a second descriptor and attempting a non-blocking exclusive
+        lock fails exactly while the original holder (which may be another
+        process or this one) is alive; every lock taken here is released when
+        the probe descriptor closes.
+        """
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        except FileNotFoundError:
+            return False
+        try:
+            try:
+                self._fcntl.flock(fd, self._fcntl.LOCK_EX | self._fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            self._fcntl.flock(fd, self._fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+
+    def _reap_stale_leases(self):
+        """Drop intake leases whose holder process is gone.
+
+        Only runs under the global guard, so a live operator cannot be inside
+        its claim window at the same time.  A lease that still carries a live
+        kernel lock is left untouched.
+        """
+        changed = False
+        for name in os.listdir(self._dir):
+            if not name.startswith(PRESS_LEASE_PREFIX):
+                continue
+            body = name[len(PRESS_LEASE_PREFIX):]
+            if not body.isdigit():
+                continue
+            job_id = int(body)
+            path = os.path.join(self._dir, name)
+            if self._lease_is_live(path):
+                continue
+            self._unlink_quiet(path)
+            changed = True
+            for job in self._meta['jobs']:
+                if job['id'] == job_id:
+                    job['leased'] = False
+        if changed:
+            self._publish_meta()
+            self._fsync_directory()
+
     def _recover_files(self):
         """Remove intake leftovers and band files already durably confirmed.
 
@@ -1546,9 +1703,12 @@ class PressQueue:
         job id is absent from the metadata; a confirm that published metadata
         before unlinking its band leaves the now-obsolete band behind.  Both
         are safe to remove because reconciliation anchors on the press's
-        independent progress.
+        independent progress.  On a two-press queue, leases left by a killed
+        run_on call are reclaimed the same way.
         """
         self._sweep_temporaries()
+        if self._dual:
+            self._reap_stale_leases()
         referenced = {job['id']: job for job in self._meta['jobs']}
         for name in os.listdir(self._dir):
             if not name.startswith(PRESS_BAND_PREFIX):
@@ -1607,6 +1767,10 @@ class PressQueue:
                 f'printer progress {confirmed} is outside job {job["name"]} '
                 f'height {job["h"]}')
         job['confirmed'] = confirmed
+        if confirmed >= job['h']:
+            # A finished job leaves nothing to lease or own.
+            job['leased'] = False
+            job['owner'] = None
         self._publish_meta()
         self._reclaim_confirmed_bands(job, confirmed)
 
@@ -1615,30 +1779,49 @@ class PressQueue:
                    for job in self._meta['jobs'])
 
     # ---------------------------------------------------------------- submit
-    def submit(self, name, stream, *, urgent=False):
+    def submit(self, name, stream, *, urgent=False, stock='plain'):
         """Durably accept one PNG proof into the queue.
 
         ``stream`` only needs ``read(n)`` and may return short reads; the PNG
         is decoded with :func:`decode`, including its format, CRC and limit
         errors.  Returns ``None`` on success.  The caller keeps ownership of
         the stream and may close it once this returns (or raises).
+
+        The PNG is decoded before taking the cross-process queue guard, so an
+        intake blocked on ``read`` never stalls the other intake process.  All
+        visibility, capacity and budget checks happen inside the guard.  On a
+        two-press queue ``stock`` is ``'plain'`` or ``'coated'``; a single-press
+        queue only accepts the default ``'plain'``.
         """
         self._require_open()
-        if not isinstance(name, str) or _PRESS_NAME_RE.fullmatch(name) is None:
+        if not _valid_press_name(name):
             raise ValueError(
                 'name must be 1..32 ASCII letters, digits or hyphens')
-        with self._lock:
+        if stock not in PRESS_STOCKS:
+            raise ValueError("stock must be 'plain' or 'coated'")
+        if not self._dual and stock != PRESS_STOCK_PLAIN:
+            raise ValueError(
+                'coated stock is only available on a two-press queue')
+
+        # Decode outside every lock: a stream parked in read() must not block
+        # the other intake process from making progress.
+        raster = decode(stream)
+        width, height = raster.width, raster.height
+        if width > PRESS_MAX_SIDE or height > PRESS_MAX_SIDE:
+            raise ValueError('PNG side exceeds the 2048 pixel limit')
+
+        with self._guard():
+            # Re-read the ledger under the cross-process guard: another intake
+            # process may have committed jobs (and advanced next_id) while this
+            # call was decoding.  Allocating from stale state is exactly how
+            # two submits collide on the same press.b<id>.<band> file.
+            self._refresh_meta_locked()
             jobs = self._meta['jobs']
             if len(jobs) >= PRESS_MAX_JOBS:
                 raise ValueError(
                     f'press queue is limited to {PRESS_MAX_JOBS} jobs')
             if any(job['name'] == name for job in jobs):
                 raise ValueError(f'duplicate job name: {name!r}')
-
-            raster = decode(stream)
-            width, height = raster.width, raster.height
-            if width > PRESS_MAX_SIDE or height > PRESS_MAX_SIDE:
-                raise ValueError('PNG side exceeds the 2048 pixel limit')
 
             pending = self._unconfirmed_bytes() + len(raster.pixels)
             if pending > PRESS_UNCONFIRMED_LIMIT:
@@ -1654,17 +1837,22 @@ class PressQueue:
                 'h': height,
                 'urgent': bool(urgent),
                 'confirmed': 0,
+                'stock': stock,
+                'owner': None,
+                'leased': False,
             }
             try:
                 self._write_job_bands(job_id, width, height, raster.pixels)
                 self._fsync_directory()
                 jobs.append(record)
+                # The id is now consumed forever; never roll next_id back, even
+                # on failure, or a concurrent process's committed job could be
+                # reused.  Orphan bands of a failed id are swept on reopen.
                 self._meta['next_id'] = job_id + 1
                 self._publish_meta()
             except BaseException:
                 if record in jobs:
                     jobs.remove(record)
-                self._meta['next_id'] = job_id
                 self._remove_job_band_files(job_id)
                 raise
         return None
@@ -1690,21 +1878,39 @@ class PressQueue:
         ``confirmed_rows`` counts only rows the queue has durably confirmed.
         """
         self._require_open()
-        with self._lock:
+        with self._guard():
+            self._refresh_meta_locked()
             return tuple((job['name'], job['confirmed'], job['h'])
                          for job in self._meta['jobs'])
 
     # ------------------------------------------------------------------- run
+    def _refresh_meta_locked(self):
+        """Reload the ledger while holding the guard.
+
+        Another process sharing the directory may have published a newer
+        ledger between two guarded sections of one call (for example while
+        this call was blocked inside ``device.write``).  Re-reading under the
+        guard makes the next publish preserve every remote update.
+        """
+        with open(self._meta_path(), 'rb') as handle:
+            meta = json.loads(handle.read())
+        if meta.get('magic') != PRESS_MAGIC:
+            raise ValueError('press queue metadata is corrupt')
+        self._meta = meta
+
+    def _validate_progress(self, progress, job):
+        if isinstance(progress, bool) or not isinstance(progress, int):
+            raise TypeError('device.progress must return an integer')
+        if progress < 0 or progress > job['h']:
+            raise ValueError(
+                f'device progress {progress} for {job["name"]} is outside '
+                f'0..{job["h"]}')
+
     def _reconcile(self, device):
-        """Adopt the press's independent progress for every queued job."""
+        """Adopt the single press's independent progress for every job."""
         for job in self._meta['jobs']:
             progress = device.progress(job['name'])
-            if isinstance(progress, bool) or not isinstance(progress, int):
-                raise TypeError('device.progress must return an integer')
-            if progress < 0 or progress > job['h']:
-                raise ValueError(
-                    f'device progress {progress} for {job["name"]} is outside '
-                    f'0..{job["h"]}')
+            self._validate_progress(progress, job)
             if progress != job['confirmed']:
                 self._confirm(job, progress)
 
@@ -1735,24 +1941,33 @@ class PressQueue:
                 f'incomplete: {len(data)} != {byte_count}')
         return data
 
+    def _check_max_bands(self, max_bands):
+        if isinstance(max_bands, bool) or not isinstance(max_bands, int):
+            raise TypeError('max_bands must be an integer')
+        if not 0 <= max_bands <= PRESS_MAX_BANDS_PER_RUN:
+            raise ValueError('max_bands must be in 0..64')
+
     def run(self, device, max_bands):
-        """Reconcile with the press and send at most ``max_bands`` new bands.
+        """Reconcile with the single press and send at most ``max_bands`` bands.
 
         Returns the number of bands sent in this call whose acceptance was
         acknowledged.  ``max_bands`` in 0..64; ``0`` only reconciles.  Any
         ``OSError`` from the device is propagated unchanged and sending stops;
         bands the queue has not durably confirmed are resolved by the next
-        reconciliation.
+        reconciliation.  A two-press queue must use :meth:`run_on` instead.
         """
         self._require_open()
-        if isinstance(max_bands, bool) or not isinstance(max_bands, int):
-            raise TypeError('max_bands must be an integer')
-        if not 0 <= max_bands <= PRESS_MAX_BANDS_PER_RUN:
-            raise ValueError('max_bands must be in 0..64')
-        with self._lock:
+        self._check_max_bands(max_bands)
+        if self._dual:
+            raise ValueError(
+                'this is a two-press queue; use run_on(press, devices, ...)')
+        sent = 0
+        with self._guard():
+            self._refresh_meta_locked()
             self._reconcile(device)
-            sent = 0
-            while sent < max_bands:
+        while sent < max_bands:
+            with self._guard():
+                self._refresh_meta_locked()
                 job = self._select_job()
                 if job is None:
                     break
@@ -1765,15 +1980,247 @@ class PressQueue:
                 y = band_index * PRESS_BAND_ROWS
                 row_count = min(PRESS_BAND_ROWS, job['h'] - y)
                 byte_count = row_count * job['w']
+                job_id = job['id']
                 pixels = self._read_band(job, band_index, byte_count)
-                # Device OSErrors intentionally escape unwrapped: the caller
-                # receives the press's own exception and the next run reconciles
-                # whatever the press actually accepted.
-                total_rows = device.write(
-                    job['name'], y, job['w'], row_count, pixels)
+            # Device OSErrors intentionally escape unwrapped: the caller
+            # receives the press's own exception and the next run reconciles
+            # whatever the press actually accepted.  No queue guard is held
+            # while waiting on the press, so the other operator keeps moving.
+            total_rows = device.write(
+                job['name'], y, job['w'], row_count, pixels)
+            with self._guard():
+                self._refresh_meta_locked()
+                job = next(j for j in self._meta['jobs'] if j['id'] == job_id)
                 self._confirm(job, total_rows)
+            sent += 1
+        return sent
+
+    # ------------------------------------------------------------- two presses
+    def _validate_run_on(self, press, devices, max_bands):
+        self._check_max_bands(max_bands)
+        if not self._dual:
+            raise ValueError(
+                'this is a single-press queue; use run(device, max_bands)')
+        if not _valid_press_name(press) or press not in self._meta['presses']:
+            raise ValueError(f'unknown press device name: {press!r}')
+        if not isinstance(devices, dict):
+            raise ValueError('devices must map both press names to drivers')
+        for name in self._meta['presses']:
+            driver = devices.get(name)
+            if driver is None:
+                raise ValueError(f'missing driver for press {name!r}')
+            for member in ('write', 'progress', 'stock'):
+                if not callable(getattr(driver, member, None)):
+                    raise ValueError(
+                        f'press driver {name!r} needs a {member}() method')
+        return self._meta['presses']
+
+    def _acquire_lease(self, job_id):
+        """Take the per-job lease lock without blocking.
+
+        Returns the held descriptor, or ``None`` when another live operator
+        already holds it.  A leftover file from a dead operator locks
+        successfully because the kernel released its flock.
+        """
+        path = self._lease_path(job_id)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            self._fcntl.flock(
+                fd, self._fcntl.LOCK_EX | self._fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        return fd
+
+    def _reconcile_on(self, press, devices):
+        """Adopt both presses' real progress and lapse dead zero-row claims.
+
+        Runs under the global guard.  The presses' own progress is the source
+        of truth: any rows a press has durably accepted are adopted even when
+        the ledger never recorded the band, and an unowned job a press has
+        already put paper on becomes bound to that press.  A job bound to a
+        press whose process is gone (no live lease) before that press accepted
+        a single row returns to the unclaimed pool; any accepted rows keep it
+        bound to its original press forever.
+        """
+        self._reap_stale_leases()
+        presses = self._meta['presses']
+        for job in self._meta['jobs']:
+            if job['confirmed'] >= job['h']:
+                continue
+            owner = job['owner']
+            if owner is not None:
+                progress = devices[owner].progress(job['name'])
+                self._validate_progress(progress, job)
+                if progress != job['confirmed']:
+                    self._confirm(job, progress)
+            else:
+                # Unclaimed job: adopt whichever press has real progress.
+                for candidate in presses:
+                    progress = devices[candidate].progress(job['name'])
+                    self._validate_progress(progress, job)
+                    if progress > 0:
+                        job['owner'] = candidate
+                        job['leased'] = False
+                        self._publish_meta()
+                        if progress != job['confirmed']:
+                            self._confirm(job, progress)
+                        break
+            if job['confirmed'] >= job['h']:
+                continue
+            # Lapse rule: owner set, nothing physically printed, lease dead.
+            if job['owner'] is not None and job['owner'] != press:
+                live = self._lease_is_live(self._lease_path(job['id']))
+                owner_progress = devices[job['owner']].progress(job['name'])
+                self._validate_progress(owner_progress, job)
+                if not live and owner_progress == 0:
+                    job['owner'] = None
+                    job['leased'] = False
+                    self._publish_meta()
+            elif job['owner'] is None and job.get('leased'):
+                live = self._lease_is_live(self._lease_path(job['id']))
+                if not live:
+                    job['leased'] = False
+                    self._publish_meta()
+
+    def _current_stock(self, driver):
+        stock = driver.stock()
+        if stock is not None and stock not in PRESS_STOCKS:
+            raise ValueError(f"device stock() returned invalid stock: {stock!r}")
+        return stock
+
+    def _select_for_press(self, press, driver, blocked=()):
+        """Pick this press's next job under the global guard.
+
+        Returns the job record or ``None``.  A job this press already started
+        is always finished first; while its stock is not mounted nothing else
+        may be sent.  Otherwise urgent-first, FIFO, stock-matching, unclaimed
+        and not leased by a live attempt on the other press.  ``blocked`` lists
+        job ids whose lease this call found held and which it must not retry.
+        """
+        stock = self._current_stock(driver)
+        jobs = self._meta['jobs']
+        for job in jobs:
+            if job['owner'] == press and job['confirmed'] < job['h']:
+                # The bound job has priority; a stock mismatch parks the press.
+                if stock != job['stock']:
+                    return None
+                return job
+        if stock is None:
+            return None
+        candidates = [job for job in jobs
+                      if job['confirmed'] < job['h']
+                      and job['owner'] is None
+                      and not job.get('leased')
+                      and job['id'] not in blocked
+                      and job['stock'] == stock]
+        urgent = [job for job in candidates if job['urgent']]
+        return (urgent + candidates)[0] if (urgent or candidates) else None
+
+    def run_on(self, press, devices, max_bands):
+        """Run one output call for ``press`` on a shared two-press queue.
+
+        ``devices`` maps both configured press names to drivers exposing
+        ``write(name, y, width, rows, pixels)``, ``progress(name)`` and
+        ``stock()``.  First reconciles both presses' durable progress (a
+        ``max_bands=0`` call only does this and sends nothing), then sends at
+        most ``max_bands`` bands (0..64), returning the number acknowledged in
+        this call.  One output call per device runs at a time; driver
+        ``OSError``s propagate unchanged and stop further sends.
+        """
+        self._require_open()
+        presses = self._validate_run_on(press, devices, max_bands)
+        driver = devices[press]
+        # Per-device call lock, taken before any queue guard so two calls for
+        # the same press serialize across processes without deadlocking.
+        dev_key = f'dev:{press}'
+        dev_fd = self._guard_fds.get(dev_key)
+        if dev_fd is None:
+            dev_fd = os.open(self._devlock_path(press),
+                             os.O_RDWR | os.O_CREAT, 0o644)
+            self._guard_fds[dev_key] = dev_fd
+        self._fcntl.flock(dev_fd, self._fcntl.LOCK_EX)
+        held_leases = {}
+        try:
+            with self._guard():
+                self._refresh_meta_locked()
+                self._reconcile_on(press, devices)
+            sent = 0
+            blocked = set()
+            while sent < max_bands:
+                with self._guard():
+                    self._refresh_meta_locked()
+                    job = self._select_for_press(press, driver, blocked)
+                    if job is None:
+                        break
+                    job_id = job['id']
+                    lease_fd = held_leases.get(job_id)
+                    if lease_fd is None:
+                        lease_fd = self._acquire_lease(job_id)
+                        if lease_fd is None:
+                            # The other press is actively attempting this job.
+                            # Mark the hint so selection skips it, remember it
+                            # for this call, and look for another suitable job.
+                            if not job.get('leased'):
+                                job['leased'] = True
+                                self._publish_meta()
+                            blocked.add(job_id)
+                            continue
+                        blocked.discard(job_id)
+                        held_leases[job_id] = lease_fd
+                        if job['owner'] is None:
+                            job['leased'] = True
+                            job['owner'] = press
+                            self._publish_meta()
+                        elif not job.get('leased'):
+                            job['leased'] = True
+                            self._publish_meta()
+                    confirmed = job['confirmed']
+                    if confirmed % PRESS_BAND_ROWS != 0:
+                        raise ValueError(
+                            f'job {job["name"]} has a non-band-aligned '
+                            f'confirmed row count {confirmed}')
+                    band_index = confirmed // PRESS_BAND_ROWS
+                    y = band_index * PRESS_BAND_ROWS
+                    row_count = min(PRESS_BAND_ROWS, job['h'] - y)
+                    byte_count = row_count * job['w']
+                    pixels = self._read_band(job, band_index, byte_count)
+                    name, width = job['name'], job['w']
+                total_rows = driver.write(name, y, width, row_count, pixels)
+                with self._guard():
+                    self._refresh_meta_locked()
+                    current = next(
+                        j for j in self._meta['jobs'] if j['id'] == job_id)
+                    self._confirm(current, total_rows)
                 sent += 1
+                # A band went out: re-evaluate blocked candidates once more.
+                blocked.clear()
             return sent
+        finally:
+            # Release every lease this call held.  The durable owner binding
+            # survives an ordinary call return: only reconciliation after a
+            # process death lapses a zero-row claim.  Finished jobs have both
+            # fields cleared by _confirm already.
+            for job_id, fd in held_leases.items():
+                try:
+                    self._fcntl.flock(fd, self._fcntl.LOCK_UN)
+                    os.close(fd)
+                except OSError:
+                    pass
+            with self._guard():
+                try:
+                    self._refresh_meta_locked()
+                    for job_id in held_leases:
+                        self._unlink_quiet(self._lease_path(job_id))
+                        for job in self._meta['jobs']:
+                            if job['id'] == job_id and job.get('leased') \
+                                    and job['confirmed'] < job['h']:
+                                job['leased'] = False
+                    self._publish_meta()
+                    self._fsync_directory()
+                except (OSError, ValueError):
+                    pass
+            self._fcntl.flock(dev_fd, self._fcntl.LOCK_UN)
 
     # ------------------------------------------------------------- inspection
     def directory_size(self):

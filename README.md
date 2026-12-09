@@ -85,6 +85,52 @@ band, or prints an urgent job ahead of an already-started normal job. At every
 point from `create` return the directory's logical file size (including
 transients and crash leftovers) stays within 6.5 MiB.
 
+### Two-press shared queue
+
+`PressQueue.create(directory, *, presses=[name_a, name_b])` opens a shared
+two-press queue. The two names follow the same 1–32 ASCII
+letter/digit/hyphen rule as job names, must differ, and fix the device
+identity for the life of the queue; `PressQueue.open` restores it. A queue
+created without `presses` stays a single-press queue and keeps using `run`,
+and `submit(..., stock=...)` only accepts the default `'plain'` there.
+
+On a two-press queue `submit(name, stream, *, urgent=False, stock='plain')`
+also accepts `stock='coated'`. All other intake rules are unchanged: the same
+PNG format, short-read handling, 2048-side limit, unique names, 16-job cap and
+6 MiB unconfirmed-payload budget (`BufferError`), which is shared across both
+intake processes. The PNG is decoded before any cross-process lock is taken,
+so an intake whose stream is parked in `read` never blocks the other intake;
+the ledger is re-read inside the lock before a job id is allocated, so two
+concurrent submits never collide on a band file and a failed submit never
+reuses or blocks an id. `jobs()` still lists `(name, confirmed_rows, height)`
+in the actual durable commit order.
+
+Output uses `run_on(press, devices, max_bands)`, where `devices` maps both
+press names to drivers. Each driver provides `write(name, y, width, rows,
+pixels)` (32 rows per band, shorter final band), `progress(name)` and a new
+`stock()` returning the currently mounted `'plain'`/`'coated'` stock or
+`None` when nothing is loaded. The same `max_bands` 0–64 limit and
+acknowledged-band return value apply; `max_bands=0` only reconciles both
+presses' real progress and durably records it, sending nothing. One output
+call per device runs at a time, enforced by a per-device `flock`; either
+device's `progress` stays readable while the other is blocked inside
+`write`. Driver `OSError`s propagate unchanged and stop that call.
+
+Selection: a job not yet started may be claimed by either device currently
+mounting its stock, urgent first and FIFO among equals. A per-job lease file
+(`press.l.<id>`, `flock`-locked while an operator is attempting the job) means
+the other press cannot steal a job that is being sent even before its first
+row is accepted, while other suitable jobs still go out. A job with any
+accepted rows is bound to its original press forever and that press must
+finish it first; if the press changes to a non-matching stock it sends
+nothing until the matching stock is remounted, then resumes from the real
+progress. If a process is killed, reopening reconciles from both presses'
+durable progress: a zero-row claim whose lease died returns to the unclaimed
+pool, while any accepted rows pin the job to its original press. Accepted
+bands are never resent and confirmed prefixes release the payload budget.
+Unknown press names, bad stock values and mode mismatches raise
+`ValueError`.
+
 
 ## Imposed sheets with slot-bounded guillotine pickup
 
