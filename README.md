@@ -85,3 +85,32 @@ band, or prints an urgent job ahead of an already-started normal job. At every
 point from `create` return the directory's logical file size (including
 transients and crash leftovers) stays within 6.5 MiB.
 
+
+## Imposed sheets with slot-bounded guillotine pickup
+
+`impose_sheet(width, height, pieces, pickup, slots, scratch, write_png)` imposes
+1–8 grayscale proofs onto one sheet of at most 2048×2048 and returns an
+executable cutting/pickup sequence. Each piece is
+`(name, rect, turn, stream)`: `rect=(left, top, right, bottom)` is a
+non-empty, in-sheet, pairwise non-overlapping half-open rectangle; `turn` is
+`0` or `90` (a 90° clockwise turn, so the rotated PNG dimensions must match the
+rect); the stream only needs `read(n)` and may short-read. Areas outside the
+piece rectangles stay at grayscale 255.
+
+The returned tuple holds `('cut', rect, axis, at)` guillotine cuts (in sheet
+coordinates, `axis='x'` for an edge-to-edge vertical cut) and
+`('take', name)` pickups in the exact `pickup` order. Empty trim cut off a
+fragment is discarded without using a slot; every fragment still holding a
+piece occupies one of the `slots` (1–8), and the count never exceeds it after
+any cut. When the pieces are valid but no such sequence exists,
+`impose_sheet` raises `Uncuttable` (a `ValueError` subclass).
+
+All input PNGs are fully validated and a legal plan must exist before
+`write_png` is called even once. Bad PNGs raise `InvalidPNG` (CRC failures
+mention `CRC`); other parameter or dimension problems raise `ValueError`; none
+of these failures call the writer, and an exception from the writer propagates
+unchanged. Decoded samples are reconstructed row by row straight into a single
+memory-mapped scratch plane that is removed before return, so a full
+2048×2048 sheet adds under 2 MiB of Python heap (per `tracemalloc`, excluding
+the caller's fixtures and the bytes the writer retains) while the scratch
+directory stays within 5 MiB and is restored empty.

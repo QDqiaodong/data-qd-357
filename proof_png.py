@@ -40,6 +40,10 @@ class InvalidPNG(ValueError):
     pass
 
 
+class Uncuttable(ValueError):
+    """The pieces are valid but no slot-bounded pickup sequence exists."""
+
+
 @dataclass(frozen=True)
 class Raster:
     width: int
@@ -1784,3 +1788,431 @@ class PressQueue:
             if stat.S_ISREG(st.st_mode):
                 total += st.st_size
         return total
+
+
+# ---------------------------------------------------------------------------
+# Imposed sheets with slot-bounded guillotine pickup
+# ---------------------------------------------------------------------------
+
+IMPOSE_NAME_RE = re.compile(r'[A-Za-z0-9-]{1,32}\Z')
+IMPOSE_MAX_PIECES = 8
+IMPOSE_READ_CHUNK = 64 * 1024
+
+
+def _is_plain_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_impose(width, height, pieces, pickup, slots, scratch, write_png):
+    if not _is_plain_int(width) or not _is_plain_int(height):
+        raise ValueError('sheet width and height must be integers')
+    if not (1 <= width <= MAX_SIDE and 1 <= height <= MAX_SIDE):
+        raise ValueError('sheet sides must be in 1..2048 pixels')
+    if not _is_plain_int(slots) or not (1 <= slots <= IMPOSE_MAX_PIECES):
+        raise ValueError('slots must be an integer in 1..8')
+    if not isinstance(pieces, (tuple, list)) or not (
+            1 <= len(pieces) <= IMPOSE_MAX_PIECES):
+        raise ValueError('pieces must contain 1..8 entries')
+    if not callable(write_png):
+        raise ValueError('write_png must be callable')
+    if not isinstance(scratch, (str, bytes, os.PathLike)) or not os.path.isdir(
+            os.fspath(scratch)):
+        raise ValueError('scratch must be an existing directory')
+    if not isinstance(pickup, (tuple, list)) or len(pickup) != len(pieces):
+        raise ValueError('pickup must list every piece exactly once')
+
+    names = set()
+    rects = []
+    for entry in pieces:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 4:
+            raise ValueError('each piece must be a (name, rect, turn, stream) entry')
+        name, rect, turn, stream = entry
+        if not isinstance(name, str) or IMPOSE_NAME_RE.fullmatch(name) is None:
+            raise ValueError(
+                'piece name must be 1..32 ASCII letters, digits or hyphens')
+        if name in names:
+            raise ValueError(f'duplicate piece name: {name!r}')
+        names.add(name)
+        if not isinstance(rect, (tuple, list)) or len(rect) != 4 or not all(
+                _is_plain_int(value) for value in rect):
+            raise ValueError('rect must be a tuple of four integers')
+        left, top, right, bottom = rect
+        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+            raise ValueError('rect is empty or outside the sheet')
+        if turn not in (0, 90):
+            raise ValueError('turn must be 0 or 90')
+        if not hasattr(stream, 'read') or not callable(stream.read):
+            raise ValueError('piece stream must provide a read method')
+        rects.append((left, top, right, bottom))
+
+    for index, one in enumerate(rects):
+        for other in rects[index + 1:]:
+            if (one[0] < other[2] and other[0] < one[2]
+                    and one[1] < other[3] and other[1] < one[3]):
+                raise ValueError('piece rectangles must not overlap')
+
+    for name in pickup:
+        if not isinstance(name, str) or name not in names:
+            raise ValueError('pickup must list every piece name exactly once')
+    if len(set(pickup)) != len(pickup):
+        raise ValueError('pickup must list every piece name exactly once')
+
+
+def _plan_pickup(width, height, rect_by_name, pickup, slots):
+    """Search guillotine cuts so ordered pickup never exceeds the slots.
+
+    The table starts with one fragment covering the whole sheet.  A state maps
+    each surviving fragment rectangle to the piece names still inside it.
+    A cut that detaches a region holding no pieces just discards empty trim,
+    which never occupies a slot.
+    """
+    all_names = tuple(rect_by_name)
+
+    def contained(rect):
+        left, top, right, bottom = rect
+        return tuple(name for name in all_names
+                     if (rect_by_name[name][0] >= left
+                         and rect_by_name[name][2] <= right
+                         and rect_by_name[name][1] >= top
+                         and rect_by_name[name][3] <= bottom))
+
+    def legal_cuts(rect, names):
+        left, top, right, bottom = rect
+        x_at, y_at = set(), set()
+        for name in names:
+            pl, pt, pr, pb = rect_by_name[name]
+            if pl > left:
+                x_at.add(pl)
+            if pr < right:
+                x_at.add(pr)
+            if pt > top:
+                y_at.add(pt)
+            if pb < bottom:
+                y_at.add(pb)
+        for at in sorted(x_at):
+            if all(not (rect_by_name[name][0] < at < rect_by_name[name][2])
+                   for name in names):
+                yield ('x', at)
+        for at in sorted(y_at):
+            if all(not (rect_by_name[name][1] < at < rect_by_name[name][3])
+                   for name in names):
+                yield ('y', at)
+
+    memo = {}
+
+    def search(state, step):
+        if step == len(pickup):
+            return ()
+        key = (step, tuple(sorted((rect, names)
+                                  for rect, names in state.items())))
+        if key in memo:
+            return memo[key]
+        target_name = pickup[step]
+        target_rect = rect_by_name[target_name]
+        operations = None
+
+        # A piece can leave only when its fragment is exactly its own rect.
+        if state.get(target_rect) == (target_name,):
+            remaining = {rect: names for rect, names in state.items()
+                         if rect != target_rect}
+            tail = search(remaining, step + 1)
+            if tail is not None:
+                operations = (('take', target_name),) + tail
+
+        if operations is None:
+            for rect, names in state.items():
+                left, top, right, bottom = rect
+                for axis, at in legal_cuts(rect, names):
+                    if axis == 'x':
+                        first = (left, top, at, bottom)
+                        second = (at, top, right, bottom)
+                    else:
+                        first = (left, top, right, at)
+                        second = (left, at, right, bottom)
+                    names_a = contained(first)
+                    names_b = contained(second)
+                    if not names_a and not names_b:
+                        continue
+                    next_state = {other_rect: other_names
+                                  for other_rect, other_names in state.items()
+                                  if other_rect != rect}
+                    # Empty trim (a side holding no pieces) is discarded.
+                    if names_a:
+                        next_state[first] = names_a
+                    if names_b:
+                        next_state[second] = names_b
+                    # Only fragments still holding pieces occupy a slot.
+                    if len(next_state) > slots:
+                        continue
+                    tail = search(next_state, step)
+                    if tail is not None:
+                        operations = (('cut', rect, axis, at),) + tail
+                        break
+                if operations is not None:
+                    break
+        memo[key] = operations
+        return operations
+
+    plan = search({(0, 0, width, height): all_names}, 0)
+    if plan is None:
+        raise Uncuttable('no guillotine sequence satisfies the pickup order and slots')
+    return plan
+
+
+def _stream_exact(stream, size):
+    data = bytearray()
+    while len(data) < size:
+        part = stream.read(size - len(data))
+        if not part:
+            raise InvalidPNG('truncated PNG')
+        data.extend(part)
+    return data
+
+
+def _reconstruct_row(filter_byte, raw_row, previous, width):
+    row = bytearray(width)
+    if filter_byte == 0:
+        row[:] = raw_row
+        return row
+    if filter_byte > 4:
+        raise InvalidPNG('invalid scanline filter')
+    for x in range(width):
+        left = row[x - 1] if x else 0
+        up = previous[x] if previous is not None else 0
+        corner = previous[x - 1] if x and previous is not None else 0
+        if filter_byte == 1:
+            prediction = left
+        elif filter_byte == 2:
+            prediction = up
+        elif filter_byte == 3:
+            prediction = (left + up) // 2
+        else:
+            prediction = paeth(left, up, corner)
+        row[x] = (raw_row[x] + prediction) & 255
+    return row
+
+
+def _decode_png_rows(stream, emit_row, expected_width=None, expected_height=None):
+    """Stream one PNG through the same validation rules as :func:`decode`.
+
+    Reconstructed rows are handed to ``emit_row(y, row)`` one at a time so a
+    full-sheet proof never has to live on the Python heap.  Compressed input is
+    fed to the inflater in small blocks and inflated bytes are drained row by
+    row, which keeps both working buffers within a few scanlines.
+    """
+    if _stream_exact(stream, 8) != SIGNATURE:
+        raise InvalidPNG('bad PNG signature')
+    used = 8
+    width = height = limit = 0
+    started = ended = False
+    inflater = zlib.decompressobj()
+    inflated = bytearray()
+    compressed = bytearray()
+    previous = None
+    row_index = 0
+
+    def drain_inflated():
+        nonlocal inflated, previous, row_index
+        while len(inflated) >= width + 1:
+            scanline = bytes(inflated[:width + 1])
+            del inflated[:width + 1]
+            row = _reconstruct_row(scanline[0], scanline[1:], previous, width)
+            emit_row(row_index, row)
+            previous = row
+            row_index += 1
+            if row_index > height:
+                raise InvalidPNG('surplus compressed or inflated data')
+
+    def inflate_block(block):
+        nonlocal row_index
+        compressed.extend(block)
+        while compressed:
+            drain_inflated()
+            if row_index >= height:
+                # Every expected scanline has been reconstructed already;
+                # any bytes still inflating past this point are surplus.
+                if produced_pending := bool(inflated):
+                    raise InvalidPNG('surplus compressed or inflated data')
+                max_length = 1
+            else:
+                room = limit - row_index * (width + 1) - len(inflated)
+                max_length = min(room + 1, width + 2)
+            # Bound both the input and the inflation window to one scanline
+            # so the inflater never materializes the whole image on the heap.
+            produced = inflater.decompress(bytes(compressed), max_length)
+            tail = inflater.unconsumed_tail
+            del compressed[:len(compressed) - len(tail)]
+            inflated.extend(produced)
+            if inflater.unused_data:
+                raise InvalidPNG('surplus compressed or inflated data')
+            drain_inflated()
+            if row_index > height:
+                raise InvalidPNG('surplus compressed or inflated data')
+            if not produced and not tail:
+                break
+
+    while True:
+        size, kind = struct.unpack('>I4s', _stream_exact(stream, 8))
+        used += size + 12
+        if size > MAX_CHUNK or used > MAX_FILE:
+            raise InvalidPNG('encoded data extends beyond limits')
+        if any(not (65 <= letter <= 90 or 97 <= letter <= 122)
+               for letter in kind) or kind[2] & 32:
+            raise InvalidPNG('invalid chunk type')
+        if not width and (kind != b'IHDR' or size != 13):
+            raise InvalidPNG('expected IHDR')
+        checksum = zlib.crc32(kind)
+        remaining = size
+        if kind == b'IHDR':
+            payload = _stream_exact(stream, remaining)
+            stored, = struct.unpack('>I', _stream_exact(stream, 4))
+            if zlib.crc32(payload, checksum) != stored:
+                raise InvalidPNG(f'CRC mismatch in {kind.decode("ascii")}')
+            if width:
+                raise InvalidPNG('duplicate IHDR')
+            width, height, depth, color, compression, filtering, interlace = \
+                struct.unpack('>IIBBBBB', payload)
+            if not width or not height or width * height > MAX_PIXELS:
+                raise InvalidPNG('dimensions exceed pixel limits')
+            if (depth, color, compression, filtering, interlace) != (8, 0, 0, 0, 0):
+                raise InvalidPNG('unsupported PNG profile')
+            if expected_width is not None and (
+                    width, height) != (expected_width, expected_height):
+                raise ValueError('PNG dimensions do not match the piece rect')
+            limit = (width + 1) * height
+            continue
+
+        is_idat = kind == b'IDAT'
+        if is_idat:
+            if ended:
+                raise InvalidPNG('nonconsecutive IDAT chunks')
+            started = True
+        while remaining:
+            block = stream.read(min(IMPOSE_READ_CHUNK, remaining))
+            if not block:
+                raise InvalidPNG('truncated PNG')
+            checksum = zlib.crc32(block, checksum)
+            remaining -= len(block)
+            if is_idat:
+                try:
+                    inflate_block(block)
+                except zlib.error as exc:
+                    raise InvalidPNG('invalid zlib stream') from exc
+        stored, = struct.unpack('>I', _stream_exact(stream, 4))
+        if checksum != stored:
+            raise InvalidPNG(f'CRC mismatch in {kind.decode("ascii")}')
+
+        if kind == b'IEND':
+            if (size or not started or not inflater.eof
+                    or row_index != height or inflated or compressed):
+                raise InvalidPNG('incomplete PNG image data')
+            if stream.read(1):
+                raise InvalidPNG('trailing data after IEND')
+            return width, height
+        elif not is_idat:
+            if not kind[0] & 32:
+                raise InvalidPNG(f'unsupported critical chunk {kind.decode("ascii")}')
+            ended = started
+
+
+def _emit_sheet_png(plane, width, height, write_png):
+    write_png(SIGNATURE)
+
+    def emit_chunk(kind, payload):
+        write_png(struct.pack('>I', len(payload)) + kind + payload
+                  + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff))
+
+    emit_chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 0, 0, 0, 0))
+    compressor = zlib.compressobj(6)
+    row_buffer = bytearray(width + 1)
+    idat_buffer = bytearray()
+    # Flush often enough that the retained IDAT buffer and every emitted chunk
+    # stay small even when the sheet data does not compress.
+    idat_limit = IMPOSE_READ_CHUNK
+
+    def flush_idat():
+        if idat_buffer:
+            emit_chunk(b'IDAT', bytes(idat_buffer))
+            del idat_buffer[:]
+
+    for sheet_y in range(height):
+        start = sheet_y * width
+        row_buffer[0] = 0
+        row_buffer[1:] = plane[start:start + width]
+        idat_buffer.extend(compressor.compress(bytes(row_buffer)))
+        if len(idat_buffer) >= idat_limit:
+            flush_idat()
+    idat_buffer.extend(compressor.flush())
+    flush_idat()
+    emit_chunk(b'IEND', b'')
+
+
+def impose_sheet(width, height, pieces, pickup, slots, scratch, write_png):
+    """Impose proof pieces on one sheet and plan a slot-bounded pickup.
+
+    Every input PNG is fully validated and a legal cutting sequence must exist
+    before ``write_png`` is called even once.  Decoded samples live in a single
+    memory-mapped scratch plane rather than on the Python heap.
+    """
+    _validate_impose(width, height, pieces, pickup, slots, scratch, write_png)
+
+    rect_by_name = {entry[0]: entry[1] for entry in pieces}
+    plan = _plan_pickup(width, height, rect_by_name, pickup, slots)
+
+    scratch_dir = os.fspath(scratch)
+    fd, path = tempfile.mkstemp(prefix='proof-impose-', suffix='.raw',
+                                dir=scratch_dir)
+    plane = None
+    try:
+        os.ftruncate(fd, width * height)
+        plane = mmap.mmap(fd, width * height, access=mmap.ACCESS_WRITE)
+        fill = bytearray(b'\xff' * min(IMPOSE_READ_CHUNK, width * height))
+        filled = 0
+        total = width * height
+        while filled < total:
+            chunk_size = min(len(fill), total - filled)
+            plane[filled:filled + chunk_size] = fill[:chunk_size]
+            filled += chunk_size
+
+        for name, rect, turn, stream in pieces:
+            left, top, right, bottom = rect
+            dest_w, dest_h = right - left, bottom - top
+            if turn == 0:
+                source_w, source_h = dest_w, dest_h
+            else:
+                # A clockwise quarter turn swaps the two sides.
+                source_w, source_h = dest_h, dest_w
+
+            if turn == 0:
+                def make_sink(left=left, top=top, source_w=source_w):
+                    def sink(row_y, row):
+                        start = (top + row_y) * width + left
+                        plane[start:start + source_w] = row
+                    return sink
+            else:
+                def make_sink(left=left, top=top, width=width, dest_w=dest_w):
+                    def sink(row_y, row):
+                        # Source row row_y becomes the destination column
+                        # dest_w - 1 - row_y, read top to bottom.
+                        destination_x = left + dest_w - 1 - row_y
+                        offset = top * width + destination_x
+                        for value in row:
+                            plane[offset] = value
+                            offset += width
+                    return sink
+
+            decoded_w, decoded_h = _decode_png_rows(
+                stream, make_sink(), source_w, source_h)
+            if (decoded_w, decoded_h) != (source_w, source_h):
+                raise ValueError('PNG dimensions do not match the piece rect')
+
+        _emit_sheet_png(plane, width, height, write_png)
+        return tuple(plan)
+    finally:
+        if plane is not None:
+            plane.close()
+        os.close(fd)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
