@@ -160,3 +160,50 @@ memory-mapped scratch plane that is removed before return, so a full
 2048×2048 sheet adds under 2 MiB of Python heap (per `tracemalloc`, excluding
 the caller's fixtures and the bytes the writer retains) while the scratch
 directory stays within 5 MiB and is restored empty.
+
+## Proof archive reels and reel changes
+
+`ProofArchive(sizes, pages, read_at, scratch)` opens a page-oriented archive
+whose record bodies live on an external reel. `sizes` maps record names (1–32
+ASCII letters, digits or hyphens) to declared body byte counts: at most 112
+records, 8 MiB each and 16 MiB in total. `pages` maps page names (same name
+rule, at most 16) to `(width, height, digest, choices)` where each side is
+1–2048 and `digest` is the lowercase-hex SHA-256 of the page's row-major raw
+grayscale bytes. Each page lists 1–6 candidates: `(full,)` names one
+whole-page PNG, or `(base, patch, x, y)` names a whole-page base PNG plus a
+patch PNG that overwrites the base at origin `(x, y)` starting from zero.
+Only base records may be shared (across any pages); there are at most 12 of
+them, and a base never also acts as a full page or a patch. Bad catalog
+fields, out-of-range values and illegal or unknown record references raise
+`ValueError` while opening, before any body is read.
+
+`read_at(record, offset, count)` is the caller-owned source; it may return
+short reads, and an empty result means that record ended early. Every fetched
+body and decoded raster is spilled into `scratch`, which must be an existing
+directory and is restored empty when a call returns or fails.
+
+`read(page)` returns the `Raster` whose dimensions and SHA-256 digest match
+the catalog. Candidate PNGs use `decode`'s profile and checks; a bad or
+truncated PNG, a full-page dimension mismatch, a patch that runs past the
+paper, or a composite whose digest does not match only eliminates that
+candidate — the remaining candidates are still tried. An unknown page name
+raises `ValueError`; a page with no surviving candidate raises
+`ArchiveError` with `code == 'unavailable'`.
+
+`pack(names, budget, emit)` chooses one usable representation per requested
+page (known, non-repeating names; `budget` a non-negative integer of bytes).
+On success it calls `emit(record, body)` exactly once for every record the
+chosen representations need — shared records only once, byte-identical to the
+old reel — and returns a self-contained `(sizes, pages)` catalog holding only
+the requested pages, their chosen candidates and the records they need, so a
+fresh `ProofArchive` over the emitted reel reads every page without the old
+source. The tape length counts only delivered bodies; the exact minimum-tape
+search enumerates the subsets of the at most 12 shared bases, so any
+combination that fits is delivered. A page without a usable candidate raises
+`ArchiveError(code='unavailable')`; usable pages whose smallest combined size
+exceeds the budget raise `ArchiveError(code='budget')`; neither failure calls
+`emit`. An exception from `emit` propagates unchanged and stops further
+emission without retracting bodies already delivered. Across one `pack` call
+the bytes `read_at` returns total at most the sum of all declared record
+sizes plus the bytes handed to `emit`; standalone `read` traffic does not
+count against that bound. The original `decode` contract is unchanged.

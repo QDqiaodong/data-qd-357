@@ -11,6 +11,7 @@ per-window records (deltas and view baselines) hold historical bytes.
 from dataclasses import dataclass
 import bisect
 import contextlib
+import hashlib
 import json
 import mmap
 import os
@@ -2663,3 +2664,488 @@ def impose_sheet(width, height, pieces, pickup, slots, scratch, write_png):
             os.unlink(path)
         except FileNotFoundError:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Proof archive reels: page-oriented record catalogs with repacking
+# ---------------------------------------------------------------------------
+
+ARCHIVE_MAX_RECORDS = 112
+ARCHIVE_MAX_RECORD = 8 * 1024 * 1024
+ARCHIVE_MAX_TOTAL = 16 * 1024 * 1024
+ARCHIVE_MAX_PAGES = 16
+ARCHIVE_MAX_CHOICES = 6
+ARCHIVE_MAX_BASES = 12
+ARCHIVE_READ_CHUNK = 64 * 1024
+ARCHIVE_TMP_PREFIX = 'proof-archive-'
+
+_ARCHIVE_NAME_RE = re.compile(r'[A-Za-z0-9-]{1,32}\Z')
+_ARCHIVE_DIGEST_RE = re.compile(r'[0-9a-f]{64}\Z')
+
+
+class ArchiveError(Exception):
+    """A requested proof page cannot be produced, or a reel cannot be packed."""
+
+    def __init__(self, message, *, code):
+        super().__init__(message)
+        self.code = code
+
+
+class _CandidateRejected(Exception):
+    """A catalog candidate is well formed but fails its page geometry/digest."""
+
+
+@dataclass(frozen=True)
+class _PageCatalog:
+    width: int
+    height: int
+    digest: str
+    choices: tuple
+
+
+class _RasterSpill:
+    """A decoded raster kept in a scratch-file mapping instead of on the heap."""
+
+    __slots__ = ('path', 'mmap', 'width', 'height', '_closed')
+
+    def __init__(self, path, mapping, width, height):
+        self.path = path
+        self.mmap = mapping
+        self.width = width
+        self.height = height
+        self._closed = False
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.mmap.close()
+
+
+class _ArchiveSession:
+    """Per-call record/raster cache backed by the caller's scratch directory.
+
+    Every fetched record body and every decoded raster is spilled into a
+    scratch file so a full 16 MiB reel never has to live on the Python heap.
+    All scratch files are removed by :meth:`cleanup`, restoring the empty
+    working directory the caller provided.
+    """
+
+    def __init__(self, sizes, read_at, scratch):
+        self._sizes = sizes
+        self._read_at = read_at
+        self._scratch = scratch
+        self._bodies = {}
+        self._rasters = {}
+        self._files = []
+
+    def _new_temp(self):
+        fd, path = tempfile.mkstemp(
+            prefix=ARCHIVE_TMP_PREFIX, dir=self._scratch)
+        self._files.append(path)
+        return fd, path
+
+    def body(self, name):
+        """Spill one complete record body; ``None`` marks an early-ending one."""
+        if name in self._bodies:
+            return self._bodies[name]
+        size = self._sizes[name]
+        fd, path = self._new_temp()
+        received = 0
+        complete = False
+        try:
+            while received < size:
+                wanted = min(ARCHIVE_READ_CHUNK, size - received)
+                part = self._read_at(name, received, wanted)
+                if not part:
+                    self._bodies[name] = None
+                    return None
+                if len(part) > wanted:
+                    part = part[:wanted]
+                os.write(fd, bytes(part))
+                received += len(part)
+            complete = True
+        finally:
+            os.close(fd)
+            if not complete:
+                self._drop_file(path)
+        self._bodies[name] = path
+        return path
+
+    def raster(self, name):
+        """Decode a record's PNG, caching the raster in a scratch mapping."""
+        if name in self._rasters:
+            spill = self._rasters[name]
+            if spill is None:
+                raise InvalidPNG(f'record {name!r} is not a decodable PNG')
+            return spill
+        path = self.body(name)
+        if path is None:
+            self._rasters[name] = None
+            raise InvalidPNG(f'record {name!r} ended before its declared size')
+        try:
+            with open(path, 'rb') as stream:
+                raster = decode(stream)
+        except InvalidPNG:
+            self._rasters[name] = None
+            raise
+        fd, spill_path = self._new_temp()
+        try:
+            os.ftruncate(fd, len(raster.pixels))
+            mapping = mmap.mmap(
+                fd, len(raster.pixels), access=mmap.ACCESS_WRITE)
+            mapping[:] = raster.pixels
+        finally:
+            os.close(fd)
+        spill = _RasterSpill(spill_path, mapping, raster.width, raster.height)
+        self._rasters[name] = spill
+        return spill
+
+    def hash_spill(self, spill):
+        hasher = hashlib.sha256()
+        view = memoryview(spill.mmap)
+        for offset in range(0, len(view), ARCHIVE_READ_CHUNK):
+            hasher.update(view[offset:offset + ARCHIVE_READ_CHUNK])
+        return hasher.hexdigest()
+
+    def composite(self, base, patch, x, y, expected_digest, want_pixels):
+        """Overlay ``patch`` at ``(x, y)`` on ``base`` and check the digest."""
+        width, height = base.width, base.height
+        hasher = hashlib.sha256()
+        collected = bytearray() if want_pixels else None
+        base_map, patch_map = base.mmap, patch.mmap
+        for row_y in range(height):
+            row = bytearray(base_map[row_y * width:(row_y + 1) * width])
+            patch_y = row_y - y
+            if 0 <= patch_y < patch.height:
+                row[x:x + patch.width] = patch_map[
+                    patch_y * patch.width:(patch_y + 1) * patch.width]
+            hasher.update(row)
+            if want_pixels:
+                collected.extend(row)
+        if hasher.hexdigest() != expected_digest:
+            raise _CandidateRejected('composed digest does not match the page')
+        if want_pixels:
+            return Raster(width, height, bytes(collected))
+        return None
+
+    def _drop_file(self, path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        if path in self._files:
+            self._files.remove(path)
+
+    def cleanup(self):
+        for spill in self._rasters.values():
+            if spill is not None:
+                spill.close()
+        self._rasters.clear()
+        for path in list(self._files):
+            self._drop_file(path)
+        self._bodies.clear()
+
+
+class ProofArchive:
+    """A page-keyed archive of grayscale PNG records on one reel.
+
+    ``sizes`` maps record names to declared body sizes and ``pages`` maps page
+    names to ``(width, height, digest, choices)`` catalog entries.  Record
+    bodies are only fetched through the caller-owned ``read_at``; ``scratch``
+    is an empty working directory that is restored empty after every call.
+    """
+
+    def __init__(self, sizes, pages, read_at, scratch):
+        if not callable(read_at):
+            raise ValueError('read_at must be callable')
+        try:
+            scratch_path = os.fspath(scratch)
+        except TypeError as exc:
+            raise ValueError('scratch must be a directory path') from exc
+        if not os.path.isdir(scratch_path):
+            raise ValueError('scratch must be an existing directory')
+        self._read_at = read_at
+        self._scratch = scratch_path
+        self._sizes = self._validate_sizes(sizes)
+        self._pages = self._validate_pages(pages)
+
+    # ------------------------------------------------------------- validation
+    @staticmethod
+    def _valid_name(name):
+        return isinstance(name, str) and _ARCHIVE_NAME_RE.fullmatch(name) is not None
+
+    def _validate_sizes(self, sizes):
+        if not isinstance(sizes, dict):
+            raise ValueError('sizes must map record names to byte sizes')
+        if len(sizes) > ARCHIVE_MAX_RECORDS:
+            raise ValueError('an archive holds at most 112 records')
+        validated = {}
+        total = 0
+        for name, size in sizes.items():
+            if not self._valid_name(name):
+                raise ValueError(
+                    'record names must be 1..32 ASCII letters, digits or hyphens')
+            if not _is_plain_int(size) or not 0 <= size <= ARCHIVE_MAX_RECORD:
+                raise ValueError('each record body must be 0..8 MiB')
+            validated[name] = size
+            total += size
+        if total > ARCHIVE_MAX_TOTAL:
+            raise ValueError('the record bodies total more than 16 MiB')
+        return validated
+
+    def _require_record(self, name):
+        if not self._valid_name(name) or name not in self._sizes:
+            raise ValueError(f'unknown record reference: {name!r}')
+
+    def _mark_private(self, name, page_name, bases, private_owner):
+        if name in bases:
+            raise ValueError(
+                'a base record cannot also serve as a full page or patch')
+        owner = private_owner.get(name)
+        if owner is None:
+            private_owner[name] = page_name
+        elif owner != page_name:
+            raise ValueError('only base records may be shared across pages')
+
+    def _mark_base(self, name, bases, private_owner):
+        if name in private_owner:
+            raise ValueError(
+                'a full-page or patch record cannot also serve as a base')
+        bases.add(name)
+
+    def _validate_pages(self, pages):
+        if not isinstance(pages, dict) or not pages:
+            raise ValueError('pages must be a non-empty mapping of page entries')
+        if len(pages) > ARCHIVE_MAX_PAGES:
+            raise ValueError('an archive holds at most 16 pages')
+        validated = {}
+        bases = set()
+        private_owner = {}
+        for page_name, entry in pages.items():
+            if not self._valid_name(page_name):
+                raise ValueError(
+                    'page names must be 1..32 ASCII letters, digits or hyphens')
+            if not isinstance(entry, (tuple, list)) or len(entry) != 4:
+                raise ValueError(
+                    'each page entry must be (width, height, digest, choices)')
+            width, height, digest, choices = entry
+            if not _is_plain_int(width) or not 1 <= width <= MAX_SIDE:
+                raise ValueError('page width must be 1..2048')
+            if not _is_plain_int(height) or not 1 <= height <= MAX_SIDE:
+                raise ValueError('page height must be 1..2048')
+            if not isinstance(digest, str) or \
+                    _ARCHIVE_DIGEST_RE.fullmatch(digest) is None:
+                raise ValueError('digest must be 64 lowercase hex characters')
+            if not isinstance(choices, (tuple, list)) or \
+                    not 1 <= len(choices) <= ARCHIVE_MAX_CHOICES:
+                raise ValueError('each page must list 1..6 candidates')
+            normalized = []
+            for choice in choices:
+                if not isinstance(choice, (tuple, list)):
+                    raise ValueError('each candidate must be a tuple')
+                choice = tuple(choice)
+                if len(choice) == 1:
+                    record = choice[0]
+                    self._require_record(record)
+                    self._mark_private(record, page_name, bases, private_owner)
+                    normalized.append((record,))
+                elif len(choice) == 4:
+                    base_name, patch_name, x, y = choice
+                    self._require_record(base_name)
+                    self._require_record(patch_name)
+                    if base_name == patch_name:
+                        raise ValueError(
+                            'base and patch must name different records')
+                    if not _is_plain_int(x) or x < 0 or \
+                            not _is_plain_int(y) or y < 0:
+                        raise ValueError(
+                            'patch origins must be non-negative integers')
+                    if patch_name in bases:
+                        raise ValueError(
+                            'a base record cannot also serve as a patch')
+                    # Validate the base role before registering the patch so a
+                    # private-to-base conflict is reported on the base itself.
+                    self._mark_base(base_name, bases, private_owner)
+                    self._mark_private(
+                        patch_name, page_name, bases, private_owner)
+                    if len(bases) > ARCHIVE_MAX_BASES:
+                        raise ValueError('at most 12 shared base records')
+                    normalized.append((base_name, patch_name, x, y))
+                else:
+                    raise ValueError(
+                        'candidates are (full,) or (base, patch, x, y)')
+            validated[page_name] = _PageCatalog(
+                width, height, digest, tuple(normalized))
+        return validated
+
+    # ----------------------------------------------------------------- reading
+    def _render(self, page, choice, session, *, want_pixels):
+        if len(choice) == 1:
+            record = choice[0]
+            raster = session.raster(record)
+            if (raster.width, raster.height) != (page.width, page.height):
+                raise _CandidateRejected(
+                    'full-page PNG dimensions do not match the page')
+            digest = session.hash_spill(raster)
+            if digest != page.digest:
+                raise _CandidateRejected(
+                    'full-page digest does not match the page')
+            if want_pixels:
+                return Raster(raster.width, raster.height,
+                              bytes(raster.mmap[:]))
+            return None
+        base_name, patch_name, x, y = choice
+        base = session.raster(base_name)
+        if (base.width, base.height) != (page.width, page.height):
+            raise _CandidateRejected('base dimensions do not match the page')
+        patch = session.raster(patch_name)
+        if x + patch.width > base.width or y + patch.height > base.height:
+            raise _CandidateRejected('patch extends outside the page')
+        return session.composite(
+            base, patch, x, y, page.digest, want_pixels)
+
+    def read(self, page):
+        """Return the raster matching the page's dimensions and digest."""
+        if not isinstance(page, str) or page not in self._pages:
+            raise ValueError(f'unknown proof page: {page!r}')
+        catalog = self._pages[page]
+        session = _ArchiveSession(self._sizes, self._read_at, self._scratch)
+        try:
+            for choice in catalog.choices:
+                try:
+                    return self._render(
+                        catalog, choice, session, want_pixels=True)
+                except (_CandidateRejected, InvalidPNG):
+                    # Bad/truncated PNGs, geometry mismatches and digest
+                    # failures only eliminate this one candidate.
+                    continue
+            raise ArchiveError(
+                f'no usable candidate for page {page!r}', code='unavailable')
+        finally:
+            session.cleanup()
+
+    # ------------------------------------------------------------------ packing
+    @staticmethod
+    def _choice_records(choice):
+        if len(choice) == 1:
+            return (choice[0],)
+        return (choice[0], choice[1])
+
+    def _choose(self, page_options):
+        """Exact minimum-tape search over subsets of the shared bases.
+
+        Non-base records are catalog-validated to belong to one page only, so
+        the only sharing decision is which of the at most 12 base records to
+        carry.  For each base subset every page independently takes its
+        cheapest candidate whose base (if any) is carried; full-page and
+        private candidates are always feasible.
+        """
+        all_bases = sorted({
+            record for options in page_options
+            for _choice, _records, base_names in options
+            for record in base_names})
+        best = None
+        for mask in range(1 << len(all_bases)):
+            active = frozenset(
+                all_bases[index] for index in range(len(all_bases))
+                if mask & (1 << index))
+            picked = []
+            records = set(active)
+            # Bases carried for this subset are paid once; every page then
+            # picks the cheapest candidate whose base is already carried,
+            # paying only the records not already accounted for.
+            total = sum(self._sizes[name] for name in active)
+            feasible = True
+            for options in page_options:
+                fitting = [option for option in options
+                           if option[2] <= active]
+                if not fitting:
+                    # This subset carries no base a patch-only page needs.
+                    feasible = False
+                    break
+                choice, option_records, _base = min(
+                    fitting,
+                    key=lambda item: sum(
+                        self._sizes[record] for record in item[1]
+                        if record not in records))
+                picked.append(choice)
+                for record in option_records:
+                    if record not in records:
+                        records.add(record)
+                        total += self._sizes[record]
+            if not feasible:
+                continue
+            if best is None or total < best[2]:
+                best = (tuple(picked), records, total)
+        return best
+
+    def _validate_pack(self, names, budget, emit):
+        if not isinstance(names, (tuple, list)) or not names:
+            raise ValueError('names must be a non-empty list of page names')
+        if not _is_plain_int(budget) or budget < 0:
+            raise ValueError('budget must be a non-negative integer of bytes')
+        if not callable(emit):
+            raise ValueError('emit must be callable')
+        seen = set()
+        for name in names:
+            if not isinstance(name, str) or name not in self._pages:
+                raise ValueError(f'unknown proof page: {name!r}')
+            if name in seen:
+                raise ValueError(f'duplicate page name: {name!r}')
+            seen.add(name)
+
+    def pack(self, names, budget, emit):
+        """Pick one usable representation per page that fits ``budget``.
+
+        On success every record the chosen representations need is emitted
+        exactly once and a self-contained ``(sizes, pages)`` catalog for the
+        new reel is returned.  Failures never call ``emit``.
+        """
+        self._validate_pack(names, budget, emit)
+        session = _ArchiveSession(self._sizes, self._read_at, self._scratch)
+        try:
+            page_options = []
+            for name in names:
+                catalog = self._pages[name]
+                options = []
+                for choice in catalog.choices:
+                    try:
+                        self._render(catalog, choice, session, want_pixels=False)
+                    except (_CandidateRejected, InvalidPNG):
+                        continue
+                    records = self._choice_records(choice)
+                    base = frozenset((choice[0],)) if len(choice) == 4 \
+                        else frozenset()
+                    options.append((choice, records, base))
+                if not options:
+                    raise ArchiveError(
+                        f'no usable candidate for page {name!r}',
+                        code='unavailable')
+                page_options.append(options)
+
+            chosen, chosen_records, total = self._choose(page_options)
+            if total > budget:
+                raise ArchiveError(
+                    f'pack needs {total} bytes but the budget is {budget}',
+                    code='budget')
+
+            # All chosen records were fully fetched while rendering, so no
+            # further source reads happen during emission.
+            emitted_sizes = {}
+            for record in sorted(chosen_records):
+                path = session.body(record)
+                with open(path, 'rb') as handle:
+                    payload = handle.read()
+                emitted_sizes[record] = len(payload)
+                emit(record, payload)
+
+            emitted_pages = {}
+            for name, choice in zip(names, chosen):
+                catalog = self._pages[name]
+                emitted_pages[name] = (
+                    catalog.width, catalog.height, catalog.digest,
+                    (tuple(choice),))
+            return emitted_sizes, emitted_pages
+        finally:
+            session.cleanup()
